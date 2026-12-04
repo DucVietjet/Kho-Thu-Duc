@@ -8,6 +8,7 @@ import {
   UserProfile,
 } from '@/types/domain';
 import { formatVND } from '@/lib/demo-data';
+import { parseZaloMessageLocally } from '@/lib/zalo-ai-parser';
 import {
   Sparkles,
   Plus,
@@ -92,30 +93,23 @@ export default function SalesOrderWorkspace({
     setParsing(true);
     setAiNote(null);
     try {
-      const res = await fetch('/api/ai-parse-zalo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: zaloText, products }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setCustomerName(data.customerName || '');
-        setCustomerPhone(data.customerPhone || '');
-        setDeliveryAddress(data.deliveryAddress || '');
-        setOrderSource('zalo_ai');
+      const data = parseZaloMessageLocally(zaloText, products);
+      setCustomerName(data.customerName || '');
+      setCustomerPhone(data.customerPhone || '');
+      setDeliveryAddress(data.deliveryAddress || '');
+      setOrderSource('zalo_ai');
 
-        const firstItem = data.items?.[0];
-        if (firstItem) {
-          setSelectedProductId(firstItem.productId);
-          const matchingLot = lots.find((l) => l.product_id === firstItem.productId);
-          setSelectedLotId(matchingLot?.id || '');
-          setQtyBoxes(firstItem.qtyBoxes || 10);
-          setAiNote(
-            `AI (${data.engine === 'gemini' ? 'Gemini' : 'NLP Tiếng Việt'}) đã trích xuất thành công${
-              firstItem.confidenceNote ? `: ${firstItem.confidenceNote}` : '.'
-            }`
-          );
-        }
+      const firstItem = data.items?.[0];
+      if (firstItem) {
+        setSelectedProductId(firstItem.productId);
+        const matchingLot = lots.find((l) => l.product_id === firstItem.productId);
+        setSelectedLotId(matchingLot?.id || '');
+        setQtyBoxes(firstItem.qtyBoxes || 10);
+        setAiNote(
+          `AI (NLP Tiếng Việt) đã trích xuất thành công${
+            firstItem.confidenceNote ? `: ${firstItem.confidenceNote}` : '.'
+          }`
+        );
       }
     } finally {
       setParsing(false);
