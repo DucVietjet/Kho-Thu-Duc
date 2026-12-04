@@ -1,11 +1,12 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   AuditLog,
   BranchExpense,
   CashflowTransaction,
+  InventoryTransaction,
   Order,
   ROLE_LABELS,
   ROLE_PERMISSIONS,
@@ -24,6 +25,7 @@ import {
   DEMO_PRODUCTS,
   DEMO_RETURNS,
   DEMO_STAFF,
+  INITIAL_INVENTORY_TXS,
 } from '@/lib/demo-data';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
 import SalesOrderWorkspace from '@/components/SalesOrderWorkspace';
@@ -38,18 +40,22 @@ import {
   BarChart3,
   LogOut,
   CheckCircle2,
+  Clock,
 } from 'lucide-react';
 
 type TabKey = 'sales' | 'warehouse' | 'driver' | 'manager_report';
 
 export default function BranchOperationsApp() {
-  const [currentUser, setCurrentUser] = useState<UserProfile>(DEMO_STAFF[0]);
-  const [activeTab, setActiveTab] = useState<TabKey>('manager_report');
+  const router = useRouter();
+  const [authLoading, setAuthLoading] = useState(true);
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [activeTab, setActiveTab] = useState<TabKey>('sales');
   const [toast, setToast] = useState<string | null>(null);
 
   const [products] = useState<TileProduct[]>(DEMO_PRODUCTS);
   const [lots, setLots] = useState<TileLot[]>(DEMO_LOTS);
   const [orders, setOrders] = useState<Order[]>(DEMO_ORDERS);
+  const [inventoryTxs, setInventoryTxs] = useState<InventoryTransaction[]>(INITIAL_INVENTORY_TXS);
   const [expenses, setExpenses] = useState<BranchExpense[]>(DEMO_EXPENSES);
   const [returns, setReturns] = useState<ReturnRecord[]>(DEMO_RETURNS);
   const [cashflow, setCashflow] = useState<CashflowTransaction[]>(DEMO_CASHFLOW);
@@ -58,52 +64,102 @@ export default function BranchOperationsApp() {
   const supabaseReady = isSupabaseConfigured();
 
   useEffect(() => {
-    const loadAuth = async () => {
-      if (supabaseReady) {
-        const supabase = createClient();
-        const { data: { user } } = await supabase.auth.getUser();
-        if (user) {
-          const { data: profile } = await supabase
-            .from('user_profiles')
-            .select('*')
-            .eq('id', user.id)
-            .single();
-          if (profile) {
-            setCurrentUser(profile as UserProfile);
-            return;
-          }
-        }
+    const checkAuth = async () => {
+      if (!supabaseReady) {
+        router.replace('/login');
+        return;
       }
-      const savedId = localStorage.getItem('demo_user_id');
-      const found = DEMO_STAFF.find((s) => s.id === savedId);
-      if (found) setCurrentUser(found);
+
+      const supabase = createClient();
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      if (!user) {
+        router.replace('/login');
+        return;
+      }
+
+      const { data: profile } = await supabase
+        .from('user_profiles')
+        .select('*')
+        .eq('id', user.id)
+        .single();
+
+      if (profile) {
+        setCurrentUser(profile as UserProfile);
+      } else {
+        setCurrentUser({
+          id: user.id,
+          branch_id: DEMO_BRANCH.id,
+          full_name: user.user_metadata?.full_name || user.email || 'Nhân viên',
+          email: user.email || '',
+          role: 'pending',
+          monthly_sales_target: 0,
+        });
+      }
+      setAuthLoading(false);
     };
-    loadAuth();
-  }, [supabaseReady]);
 
-  const perms = ROLE_PERMISSIONS[currentUser.role];
+    checkAuth();
+  }, [router, supabaseReady]);
 
-  // Tự động chuyển tab hợp lệ khi đổi vai trò
   useEffect(() => {
+    if (!currentUser) return;
     if (currentUser.role === 'sales') setActiveTab('sales');
     else if (currentUser.role === 'warehouse') setActiveTab('warehouse');
     else if (currentUser.role === 'driver') setActiveTab('driver');
     else if (currentUser.role === 'branch_manager') setActiveTab('manager_report');
-  }, [currentUser.role]);
+  }, [currentUser]);
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 4000);
   };
 
-  const handleRoleSwitch = (staffId: string) => {
-    const staff = DEMO_STAFF.find((s) => s.id === staffId);
-    if (staff) {
-      localStorage.setItem('demo_user_id', staff.id);
-      setCurrentUser(staff);
-      showToast(`Đã chuyển sang vai trò: ${ROLE_LABELS[staff.role]}`);
+  const handleSignOut = async () => {
+    if (supabaseReady) {
+      const supabase = createClient();
+      await supabase.auth.signOut();
     }
+    router.replace('/login');
   };
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center text-sm text-slate-600">
+        Đang tải phiên đăng nhập...
+      </div>
+    );
+  }
+
+  if (!currentUser) return null;
+
+  if (currentUser.role === 'pending') {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white rounded-xl border border-slate-200 p-6 text-center space-y-4 shadow-sm">
+          <div className="w-12 h-12 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+            <Clock className="w-6 h-6" />
+          </div>
+          <h2 className="text-lg font-bold text-slate-900">Tài khoản đang chờ cấp quyền</h2>
+          <p className="text-sm text-slate-600">
+            Bạn đã đăng nhập bằng <strong>{currentUser.email}</strong>. Vui lòng liên hệ{' '}
+            <strong>Trưởng chi nhánh</strong> để gán vai trò (NVKD, Thủ kho, hoặc Tài xế) trong hệ thống.
+          </p>
+          <button
+            onClick={handleSignOut}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            Đăng xuất
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const perms = ROLE_PERMISSIONS[currentUser.role];
 
   const handleCreateOrder = (newOrder: Omit<Order, 'id' | 'order_code' | 'created_at'>) => {
     const orderCode = `DH-2612-${String(orders.length + 10).padStart(3, '0')}`;
@@ -114,6 +170,16 @@ export default function BranchOperationsApp() {
       created_at: new Date().toISOString(),
     };
     setOrders((prev) => [created, ...prev]);
+
+    // Giữ kho (Reserved) theo lô khi lên đơn
+    setLots((prev) =>
+      prev.map((lot) => {
+        const addedQty = newOrder.items
+          .filter((i) => i.lot_id === lot.id)
+          .reduce((s, i) => s + i.qty_boxes, 0);
+        return addedQty > 0 ? { ...lot, qty_reserved: lot.qty_reserved + addedQty } : lot;
+      })
+    );
 
     if (newOrder.deposit_amount > 0) {
       setCashflow((prev) => [
@@ -131,7 +197,7 @@ export default function BranchOperationsApp() {
         ...prev,
       ]);
     }
-    showToast(`Đã tạo đơn ${orderCode} và chuyển sang Thủ kho!`);
+    showToast(`Đã tạo đơn ${orderCode} và giữ kho cho Thủ kho xuất hàng.`);
   };
 
   const handleAddExtraToOrder = (
@@ -141,7 +207,9 @@ export default function BranchOperationsApp() {
     qtyBoxes: number
   ) => {
     const prod = products.find((p) => p.id === productId);
-    if (!prod) return;
+    const lot = lots.find((l) => l.id === lotId);
+    const ord = orders.find((o) => o.id === orderId);
+    if (!prod || !lot || !ord) return;
     const extraAmount = qtyBoxes * prod.retail_price;
     const extraWeight = qtyBoxes * prod.weight_kg_per_box;
 
@@ -173,12 +241,16 @@ export default function BranchOperationsApp() {
         l.id === lotId ? { ...l, qty_on_hand: Math.max(0, l.qty_on_hand - qtyBoxes) } : l
       )
     );
-    setAuditLogs((prev) => [
+    setInventoryTxs((prev) => [
       {
-        id: `log-${Date.now()}`,
-        actor_name: currentUser.full_name,
-        action: 'ORDER_ADDON',
-        reason: `Mua thêm ${qtyBoxes} thùng ${prod.sku} vào đơn`,
+        id: `tx-${Date.now()}`,
+        order_code: ord.order_code,
+        product_sku: prod.sku,
+        lot_code: lot.lot_code,
+        tx_type: 'export_sale',
+        qty_change: -qtyBoxes,
+        performed_by: currentUser.full_name,
+        note: `Khách mua thêm vào đơn ${ord.order_code}`,
         created_at: new Date().toISOString(),
       },
       ...prev,
@@ -194,7 +266,9 @@ export default function BranchOperationsApp() {
     note: string
   ) => {
     const prod = products.find((p) => p.id === productId);
-    if (!prod) return;
+    const lot = lots.find((l) => l.id === lotId);
+    const ord = orders.find((o) => o.id === orderId);
+    if (!prod || !lot || !ord) return;
     const costAmount = qtyBoxes * (prod.cost_price || 0);
 
     setLots((prev) =>
@@ -202,6 +276,20 @@ export default function BranchOperationsApp() {
         l.id === lotId ? { ...l, qty_on_hand: Math.max(0, l.qty_on_hand - qtyBoxes) } : l
       )
     );
+    setInventoryTxs((prev) => [
+      {
+        id: `tx-${Date.now()}`,
+        order_code: ord.order_code,
+        product_sku: prod.sku,
+        lot_code: lot.lot_code,
+        tx_type: 'breakage_out',
+        qty_change: -qtyBoxes,
+        performed_by: currentUser.full_name,
+        note: `Xuất bù bể vỡ đơn ${ord.order_code}: ${note}`,
+        created_at: new Date().toISOString(),
+      },
+      ...prev,
+    ]);
     setExpenses((prev) => [
       {
         id: `exp-${Date.now()}`,
@@ -224,7 +312,7 @@ export default function BranchOperationsApp() {
       },
       ...prev,
     ]);
-    showToast(`Đã xuất bù ${qtyBoxes} thùng và trừ vào Chi phí vận hành!`);
+    showToast(`Đã xuất bù ${qtyBoxes} thùng và trừ vào Chi phí vận hành.`);
   };
 
   const handleProcessReturn80 = (
@@ -236,18 +324,30 @@ export default function BranchOperationsApp() {
   ) => {
     const ord = orders.find((o) => o.id === orderId);
     const prod = products.find((p) => p.id === productId);
-    if (!ord || !prod) return;
+    const lot = lots.find((l) => l.id === lotId);
+    if (!ord || !prod || !lot) return;
 
     const originalValue = qtyBoxes * prod.retail_price;
     const refund80 = Math.round(originalValue * 0.8);
     const profit20 = originalValue - refund80;
 
-    // 1. Cộng lại vào kho đúng lô
     setLots((prev) =>
       prev.map((l) => (l.id === lotId ? { ...l, qty_on_hand: l.qty_on_hand + qtyBoxes } : l))
     );
-
-    // 2. Ghi nhận hoàn hàng 80% / lợi nhuận 20%
+    setInventoryTxs((prev) => [
+      {
+        id: `tx-${Date.now()}`,
+        order_code: ord.order_code,
+        product_sku: prod.sku,
+        lot_code: lot.lot_code,
+        tx_type: 'return_in',
+        qty_change: qtyBoxes,
+        performed_by: currentUser.full_name,
+        note: `Nhập hoàn hàng ${ord.order_code}: ${note}`,
+        created_at: new Date().toISOString(),
+      },
+      ...prev,
+    ]);
     setReturns((prev) => [
       {
         id: `ret-${Date.now()}`,
@@ -265,8 +365,6 @@ export default function BranchOperationsApp() {
       },
       ...prev,
     ]);
-
-    // 3. Ghi chi dòng tiền hoàn 80%
     setCashflow((prev) => [
       {
         id: `cf-${Date.now()}`,
@@ -281,19 +379,7 @@ export default function BranchOperationsApp() {
       },
       ...prev,
     ]);
-
-    setAuditLogs((prev) => [
-      {
-        id: `log-${Date.now()}`,
-        actor_name: currentUser.full_name,
-        action: 'RETURN_80_PERCENT',
-        reason: `Hoàn ${qtyBoxes} thùng ${ord.order_code}: cộng kho, hoàn 80%, lãi 20%`,
-        created_at: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
-
-    showToast(`Đã nhập hoàn +${qtyBoxes} thùng vào kho, hoàn 80% và ghi nhận 20% lợi nhuận!`);
+    showToast(`Đã nhập hoàn +${qtyBoxes} thùng vào kho, hoàn 80% và ghi nhận 20% lợi nhuận.`);
   };
 
   const handleWarehouseExport = (orderId: string) => {
@@ -305,43 +391,114 @@ export default function BranchOperationsApp() {
         const matched = ord.items.filter((i) => i.lot_id === lot.id);
         const deduct = matched.reduce((s, i) => s + i.qty_boxes, 0);
         return deduct > 0
-          ? { ...lot, qty_on_hand: Math.max(0, lot.qty_on_hand - deduct) }
+          ? {
+              ...lot,
+              qty_on_hand: Math.max(0, lot.qty_on_hand - deduct),
+              qty_reserved: Math.max(0, lot.qty_reserved - deduct),
+            }
           : lot;
       })
     );
 
+    ord.items.forEach((item) => {
+      const prod = products.find((p) => p.id === item.product_id);
+      const lot = lots.find((l) => l.id === item.lot_id);
+      if (prod && lot) {
+        setInventoryTxs((prev) => [
+          {
+            id: `tx-${Date.now()}-${item.id}`,
+            order_code: ord.order_code,
+            product_sku: prod.sku,
+            lot_code: lot.lot_code,
+            tx_type: 'export_sale',
+            qty_change: -item.qty_boxes,
+            performed_by: currentUser.full_name,
+            note: `Xuất kho đơn ${ord.order_code}`,
+            created_at: new Date().toISOString(),
+          },
+          ...prev,
+        ]);
+      }
+    });
+
     setOrders((prev) =>
       prev.map((o) => (o.id === orderId ? { ...o, status: 'dispatched' } : o))
     );
-
-    setAuditLogs((prev) => [
-      {
-        id: `log-${Date.now()}`,
-        actor_name: currentUser.full_name,
-        action: 'WAREHOUSE_EXPORT',
-        reason: `Xuất kho đơn ${ord.order_code} & tự động trừ tồn kho`,
-        created_at: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
-    showToast(`Đã xuất kho đơn ${ord.order_code} và tự động trừ tồn kho!`);
+    showToast(`Đã xuất kho đơn ${ord.order_code} và tự động trừ tồn kho.`);
   };
 
-  const handleImportStock = (lotId: string, qtyBoxes: number, note: string) => {
+  const handleImportStock = (
+    lotId: string,
+    qtyBoxes: number,
+    sourceType: 'import_purchase' | 'import_transfer',
+    note: string
+  ) => {
+    const lot = lots.find((l) => l.id === lotId);
+    const prod = products.find((p) => p.id === lot?.product_id);
+    if (!lot || !prod) return;
+
     setLots((prev) =>
       prev.map((l) => (l.id === lotId ? { ...l, qty_on_hand: l.qty_on_hand + qtyBoxes } : l))
     );
-    setAuditLogs((prev) => [
+    setInventoryTxs((prev) => [
       {
-        id: `log-${Date.now()}`,
-        actor_name: currentUser.full_name,
-        action: 'WAREHOUSE_IMPORT',
-        reason: `Nhập +${qtyBoxes} thùng (${note})`,
+        id: `tx-${Date.now()}`,
+        product_sku: prod.sku,
+        lot_code: lot.lot_code,
+        tx_type: sourceType,
+        qty_change: qtyBoxes,
+        performed_by: currentUser.full_name,
+        note,
         created_at: new Date().toISOString(),
       },
       ...prev,
     ]);
-    showToast(`Đã nhập +${qtyBoxes} thùng vào kho!`);
+    showToast(`Đã nhập +${qtyBoxes} thùng vào kho.`);
+  };
+
+  const handleStocktakeAdjust = (
+    lotId: string,
+    actualQty: number,
+    isBreakage: boolean,
+    reason: string
+  ) => {
+    const lot = lots.find((l) => l.id === lotId);
+    const prod = products.find((p) => p.id === lot?.product_id);
+    if (!lot || !prod) return;
+
+    const diff = actualQty - lot.qty_on_hand;
+    setLots((prev) =>
+      prev.map((l) => (l.id === lotId ? { ...l, qty_on_hand: actualQty } : l))
+    );
+    setInventoryTxs((prev) => [
+      {
+        id: `tx-${Date.now()}`,
+        product_sku: prod.sku,
+        lot_code: lot.lot_code,
+        tx_type: isBreakage ? 'breakage_out' : 'stocktake_adjust',
+        qty_change: diff,
+        performed_by: currentUser.full_name,
+        note: reason,
+        created_at: new Date().toISOString(),
+      },
+      ...prev,
+    ]);
+
+    if (isBreakage && diff < 0) {
+      const costAmount = Math.abs(diff) * (prod.cost_price || 0);
+      setExpenses((prev) => [
+        {
+          id: `exp-${Date.now()}`,
+          branch_id: currentUser.branch_id,
+          expense_type: 'breakage',
+          amount: costAmount,
+          description: `Bể vỡ tại kho ${Math.abs(diff)} thùng ${prod.sku} (${lot.lot_code}): ${reason}`,
+          expense_date: new Date().toISOString().slice(0, 10),
+        },
+        ...prev,
+      ]);
+    }
+    showToast(`Đã cập nhật kiểm kê lô ${lot.lot_code} (${diff >= 0 ? `+${diff}` : diff} thùng).`);
   };
 
   const handleDriverPod = (
@@ -364,74 +521,53 @@ export default function BranchOperationsApp() {
           : o
       )
     );
-    setAuditLogs((prev) => [
-      {
-        id: `log-${Date.now()}`,
-        actor_name: currentUser.full_name,
-        action: 'POD_DELIVERED',
-        reason: `Xác nhận giao hàng kèm ảnh POD${hasBreakage ? ` (Báo vỡ: ${breakageNote})` : ''}`,
-        created_at: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
-    showToast('Đã lưu ảnh POD & cập nhật trạng thái Đã giao hàng!');
+    showToast('Đã lưu ảnh POD & cập nhật trạng thái Đã giao hàng.');
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
-      {/* Header */}
-      <header className="bg-slate-950 text-white border-b border-slate-800 sticky top-0 z-40">
+    <div className="min-h-screen flex flex-col bg-slate-100">
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-40">
         <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="p-2 bg-amber-500 rounded-xl text-slate-950">
+            <div className="p-2 bg-slate-900 rounded-lg text-white">
               <Layers className="w-5 h-5" />
             </div>
             <div>
-              <div className="font-bold text-base leading-tight">GạchViệt Branch OS</div>
-              <div className="text-[11px] text-slate-400">
-                {DEMO_BRANCH.name} ({DEMO_BRANCH.code}) •{' '}
-                {supabaseReady ? 'Supabase Connected' : 'Demo Mode'}
+              <div className="font-bold text-sm text-slate-900">{DEMO_BRANCH.name}</div>
+              <div className="text-[11px] text-slate-500">
+                Mã CN: {DEMO_BRANCH.code} • Hệ thống Vận hành Kho & Bán hàng
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-3">
-            <select
-              value={currentUser.id}
-              onChange={(e) => handleRoleSwitch(e.target.value)}
-              className="rounded-xl bg-slate-900 border border-slate-700 px-3 py-1.5 text-xs text-white"
-              title="Chuyển nhanh vai trò để kiểm thử phân quyền"
-            >
-              {DEMO_STAFF.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.full_name}
-                </option>
-              ))}
-            </select>
+            <div className="text-right hidden sm:block">
+              <div className="text-xs font-semibold text-slate-900">{currentUser.full_name}</div>
+              <div className="text-[11px] text-slate-500">{ROLE_LABELS[currentUser.role]}</div>
+            </div>
 
-            <Link
-              href="/login"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200"
+            <button
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
-              OAuth Login
-            </Link>
+              Đăng xuất
+            </button>
           </div>
         </div>
 
-        {/* Navigation Tabs theo Ma trận phân quyền */}
-        <div className="max-w-7xl mx-auto px-4 flex gap-1 overflow-x-auto">
+        <div className="max-w-7xl mx-auto px-4 flex gap-1 overflow-x-auto border-t border-slate-100">
           {perms.canCreateEditOrders && (
             <button
               onClick={() => setActiveTab('sales')}
               className={`px-4 py-2.5 text-xs font-semibold flex items-center gap-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
                 activeTab === 'sales'
-                  ? 'border-amber-400 text-amber-400'
-                  : 'border-transparent text-slate-400 hover:text-white'
+                  ? 'border-slate-900 text-slate-900'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               <ShoppingCart className="w-4 h-4" />
-              Bán hàng & AI Zalo
+              Bán hàng & Đơn hàng
             </button>
           )}
 
@@ -440,12 +576,12 @@ export default function BranchOperationsApp() {
               onClick={() => setActiveTab('warehouse')}
               className={`px-4 py-2.5 text-xs font-semibold flex items-center gap-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
                 activeTab === 'warehouse'
-                  ? 'border-amber-400 text-amber-400'
-                  : 'border-transparent text-slate-400 hover:text-white'
+                  ? 'border-slate-900 text-slate-900'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               <Warehouse className="w-4 h-4" />
-              Thủ kho & Lô màu
+              Quản lý Kho & Lô màu
             </button>
           )}
 
@@ -454,12 +590,12 @@ export default function BranchOperationsApp() {
               onClick={() => setActiveTab('driver')}
               className={`px-4 py-2.5 text-xs font-semibold flex items-center gap-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
                 activeTab === 'driver'
-                  ? 'border-amber-400 text-amber-400'
-                  : 'border-transparent text-slate-400 hover:text-white'
+                  ? 'border-slate-900 text-slate-900'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               <Truck className="w-4 h-4" />
-              Tài xế & Ảnh POD
+              Giao hàng & Ảnh POD
             </button>
           )}
 
@@ -468,8 +604,8 @@ export default function BranchOperationsApp() {
               onClick={() => setActiveTab('manager_report')}
               className={`px-4 py-2.5 text-xs font-semibold flex items-center gap-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
                 activeTab === 'manager_report'
-                  ? 'border-amber-400 text-amber-400'
-                  : 'border-transparent text-slate-400 hover:text-white'
+                  ? 'border-slate-900 text-slate-900'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               <BarChart3 className="w-4 h-4" />
@@ -479,15 +615,13 @@ export default function BranchOperationsApp() {
         </div>
       </header>
 
-      {/* Toast notification */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl flex items-center gap-2 text-sm border border-slate-700">
+        <div className="fixed bottom-5 right-5 z-50 bg-slate-900 text-white px-4 py-2.5 rounded-lg shadow-lg flex items-center gap-2 text-xs">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{toast}</span>
         </div>
       )}
 
-      {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6">
         {activeTab === 'sales' && perms.canCreateEditOrders && (
           <SalesOrderWorkspace
@@ -507,8 +641,10 @@ export default function BranchOperationsApp() {
             products={products}
             lots={lots}
             orders={orders}
+            inventoryTxs={inventoryTxs}
             onConfirmExport={handleWarehouseExport}
             onImportStock={handleImportStock}
+            onStocktakeAdjust={handleStocktakeAdjust}
           />
         )}
 

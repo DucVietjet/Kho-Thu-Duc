@@ -2,6 +2,7 @@ import {
   AuditLog,
   BranchExpense,
   CashflowTransaction,
+  InventoryTransaction,
   Order,
   ReturnRecord,
   TileLot,
@@ -423,6 +424,31 @@ export const DEMO_AUDIT_LOGS: AuditLog[] = [
     action: 'POD_UPLOADED',
     reason: 'Đã chụp ảnh xác nhận giao hàng DH-2612-001',
     created_at: '2026-12-02T14:30:00Z',
+  },
+];
+
+export const INITIAL_INVENTORY_TXS: InventoryTransaction[] = [
+  {
+    id: 'tx-1',
+    order_code: 'DH-2612-002',
+    product_sku: 'G6060-DA02',
+    lot_code: 'LOT-26C2',
+    tx_type: 'export_sale',
+    qty_change: -30,
+    performed_by: 'Phạm Văn Hùng (Thủ kho)',
+    note: 'Xuất kho đơn DH-2612-002',
+    created_at: '2026-12-04T11:00:00Z',
+  },
+  {
+    id: 'tx-2',
+    order_code: 'DH-2611-089',
+    product_sku: 'G8080-CA04',
+    lot_code: 'LOT-26E5',
+    tx_type: 'return_in',
+    qty_change: 4,
+    performed_by: 'Phạm Văn Hùng (Thủ kho)',
+    note: 'Nhập hoàn hàng nguyên đai đơn DH-2611-089',
+    created_at: '2026-11-26T11:00:00Z',
   },
 ];
 

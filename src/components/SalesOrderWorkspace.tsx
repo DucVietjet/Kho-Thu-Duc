@@ -66,6 +66,10 @@ export default function SalesOrderWorkspace({
   const [calcSqm, setCalcSqm] = useState(30);
   const [wastagePct, setWastagePct] = useState(5);
 
+  // Tìm kiếm & lọc danh sách đơn
+  const [orderSearch, setOrderSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending_warehouse' | 'dispatched' | 'delivered'>('all');
+
   // Modal xử lý sau xuất kho (Mua thêm / Bể vỡ / Hoàn hàng 80%)
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [editAction, setEditAction] = useState<'addon' | 'breakage' | 'return80'>('addon');
@@ -74,6 +78,16 @@ export default function SalesOrderWorkspace({
 
   const selectedProduct = products.find((p) => p.id === selectedProductId) || products[0];
   const availableLots = lots.filter((l) => l.product_id === selectedProductId);
+  const filteredOrders = orders.filter((o) => {
+    if (statusFilter !== 'all' && o.status !== statusFilter) return false;
+    if (!orderSearch.trim()) return true;
+    const q = orderSearch.trim().toLowerCase();
+    return (
+      o.order_code.toLowerCase().includes(q) ||
+      o.customer_name.toLowerCase().includes(q) ||
+      o.customer_phone.toLowerCase().includes(q)
+    );
+  });
 
   const handleProductChange = (prodId: string) => {
     setSelectedProductId(prodId);
@@ -199,8 +213,8 @@ export default function SalesOrderWorkspace({
                 <Sparkles className="w-5 h-5" />
               </div>
               <div>
-                <h2 className="font-bold text-slate-900">AI Đọc Tin Nhắn Zalo</h2>
-                <p className="text-xs text-slate-500">Dán tin nhắn khách/thầu để tự động điền đơn</p>
+                <h2 className="font-bold text-slate-900">Tạo nhanh từ tin nhắn Zalo</h2>
+                <p className="text-xs text-slate-500">Dán tin nhắn khách/thầu để tự động điền vào form</p>
               </div>
             </div>
           </div>
@@ -354,7 +368,7 @@ export default function SalesOrderWorkspace({
               >
                 {availableLots.map((l) => (
                   <option key={l.id} value={l.id}>
-                    {l.lot_code} ({l.shade_tone}) — Tồn: {l.qty_on_hand} thùng
+                    {l.lot_code} ({l.shade_tone}) — Khả dụng: {Math.max(0, l.qty_on_hand - l.qty_reserved)} thùng
                   </option>
                 ))}
               </select>
@@ -404,10 +418,27 @@ export default function SalesOrderWorkspace({
       </div>
 
       {/* Danh sách đơn hàng & Nút Sửa đơn (Mua thêm / Bể vỡ / Hoàn hàng 80%) */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="p-4 border-b border-slate-200 flex items-center justify-between">
-          <h3 className="font-bold text-slate-900">Danh sách Đơn hàng & Xử lý phát sinh</h3>
-          <span className="text-xs text-slate-500">Tổng: {orders.length} đơn</span>
+      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <h3 className="font-bold text-slate-900">Danh sách Đơn hàng ({filteredOrders.length})</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              value={orderSearch}
+              onChange={(e) => setOrderSearch(e.target.value)}
+              placeholder="Tìm mã đơn, tên, SĐT..."
+              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs w-48"
+            />
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as 'all' | 'pending_warehouse' | 'dispatched' | 'delivered')}
+              className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white"
+            >
+              <option value="all">Tất cả trạng thái</option>
+              <option value="pending_warehouse">Chờ xuất kho</option>
+              <option value="dispatched">Đang giao</option>
+              <option value="delivered">Đã giao</option>
+            </select>
+          </div>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-sm text-left">
@@ -422,7 +453,7 @@ export default function SalesOrderWorkspace({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {orders.map((ord) => {
+              {filteredOrders.map((ord) => {
                 const firstItem = ord.items[0];
                 const prod = products.find((p) => p.id === firstItem?.product_id);
                 const lot = lots.find((l) => l.id === firstItem?.lot_id);

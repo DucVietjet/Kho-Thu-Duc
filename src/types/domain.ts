@@ -124,6 +124,18 @@ export interface AuditLog {
   created_at: string;
 }
 
+export interface InventoryTransaction {
+  id: string;
+  order_code?: string;
+  product_sku: string;
+  lot_code: string;
+  tx_type: 'export_sale' | 'import_purchase' | 'import_transfer' | 'breakage_out' | 'return_in' | 'stocktake_adjust';
+  qty_change: number;
+  performed_by: string;
+  note: string;
+  created_at: string;
+}
+
 export const ROLE_LABELS: Record<UserRole, string> = {
   branch_manager: 'Trưởng chi nhánh',
   sales: 'Nhân viên kinh doanh',
