@@ -825,7 +825,7 @@ export async function createOrderRpc(input: CreateOrderRpcInput): Promise<Create
       unit_price: item.unit_price ?? 0,
       item_type: item.item_type ?? 'normal',
     })),
-    p_actor_id: input.actorId ?? input.salesId,
+    p_actor_id: input.actorId ?? null,
   });
 
   throwIfError(error, 'Không thể tạo đơn hàng mới');
