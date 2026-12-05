@@ -34,6 +34,10 @@ yarn-error.log*
 .env*
 !.env.example
 
+# worktrees & sdd scratch
+.worktrees/
+.superpowers/
+
 # vercel
 .vercel
 
