@@ -30,7 +30,9 @@ import {
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
 import SalesOrderWorkspace from '@/components/SalesOrderWorkspace';
 import WarehouseWorkspace from '@/components/WarehouseWorkspace';
-import DriverPodWorkspace from '@/components/DriverPodWorkspace';
+import DriverPodWorkspace, {
+  type DriverPodConfirmPayload,
+} from '@/components/DriverPodWorkspace';
 import ManagerReportWorkspace from '@/components/ManagerReportWorkspace';
 import {
   Layers,
@@ -49,7 +51,7 @@ export default function BranchOperationsApp() {
   const router = useRouter();
   const [authLoading, setAuthLoading] = useState(true);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
-  const [activeTab, setActiveTab] = useState<TabKey>('sales');
+  const [selectedTab, setSelectedTab] = useState<TabKey | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const [products] = useState<TileProduct[]>(DEMO_PRODUCTS);
@@ -104,14 +106,6 @@ export default function BranchOperationsApp() {
     checkAuth();
   }, [router, supabaseReady]);
 
-  useEffect(() => {
-    if (!currentUser) return;
-    if (currentUser.role === 'sales') setActiveTab('sales');
-    else if (currentUser.role === 'warehouse') setActiveTab('warehouse');
-    else if (currentUser.role === 'driver') setActiveTab('driver');
-    else if (currentUser.role === 'branch_manager') setActiveTab('manager_report');
-  }, [currentUser]);
-
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 4000);
@@ -160,6 +154,22 @@ export default function BranchOperationsApp() {
   }
 
   const perms = ROLE_PERMISSIONS[currentUser.role];
+  const defaultTab: TabKey =
+    currentUser.role === 'warehouse'
+      ? 'warehouse'
+      : currentUser.role === 'driver'
+        ? 'driver'
+        : currentUser.role === 'branch_manager'
+          ? 'manager_report'
+          : 'sales';
+  const activeTab = selectedTab ?? defaultTab;
+  const drivers = DEMO_STAFF.filter((s) => s.role === 'driver' && s.is_active !== false);
+  const activeDriverLoads = orders.reduce<Record<string, number>>((acc, ord) => {
+    if ((ord.status === 'dispatched' || ord.status === 'in_transit') && ord.driver_id) {
+      acc[ord.driver_id] = (acc[ord.driver_id] || 0) + (ord.total_weight_kg || 0);
+    }
+    return acc;
+  }, {});
 
   const handleCreateOrder = (newOrder: Omit<Order, 'id' | 'order_code' | 'created_at'>) => {
     const orderCode = `DH-2612-${String(orders.length + 10).padStart(3, '0')}`;
@@ -382,9 +392,10 @@ export default function BranchOperationsApp() {
     showToast(`Đã nhập hoàn +${qtyBoxes} thùng vào kho, hoàn 80% và ghi nhận 20% lợi nhuận.`);
   };
 
-  const handleWarehouseExport = (orderId: string) => {
+  const handleWarehouseExport = (orderId: string, driverId: string) => {
     const ord = orders.find((o) => o.id === orderId);
-    if (!ord) return;
+    const driver = drivers.find((d) => d.id === driverId);
+    if (!ord || !driver) return;
 
     setLots((prev) =>
       prev.map((lot) => {
@@ -413,7 +424,7 @@ export default function BranchOperationsApp() {
             tx_type: 'export_sale',
             qty_change: -item.qty_boxes,
             performed_by: currentUser.full_name,
-            note: `Xuất kho đơn ${ord.order_code}`,
+            note: `Xuất kho đơn ${ord.order_code} giao tài xế ${driver.full_name}`,
             created_at: new Date().toISOString(),
           },
           ...prev,
@@ -422,9 +433,19 @@ export default function BranchOperationsApp() {
     });
 
     setOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, status: 'dispatched' } : o))
+      prev.map((o) =>
+        o.id === orderId
+          ? {
+              ...o,
+              status: 'dispatched',
+              driver_id: driver.id,
+              driver_name: driver.full_name,
+              assigned_at: new Date().toISOString(),
+            }
+          : o
+      )
     );
-    showToast(`Đã xuất kho đơn ${ord.order_code} và tự động trừ tồn kho.`);
+    showToast(`Đã xuất kho đơn ${ord.order_code} và giao cho tài xế ${driver.full_name}.`);
   };
 
   const handleImportStock = (
@@ -501,21 +522,36 @@ export default function BranchOperationsApp() {
     showToast(`Đã cập nhật kiểm kê lô ${lot.lot_code} (${diff >= 0 ? `+${diff}` : diff} thùng).`);
   };
 
-  const handleDriverPod = (
-    orderId: string,
-    imageUrl: string,
-    hasBreakage: boolean,
-    breakageNote: string
-  ) => {
+  const handleDriverAcceptOrder = (orderId: string) => {
+    setOrders((prev) =>
+      prev.map((o) =>
+        o.id === orderId
+          ? { ...o, status: 'in_transit', picked_up_at: new Date().toISOString() }
+          : o
+      )
+    );
+    showToast('Đã nhận đơn đi giao.');
+  };
+
+  const handleDriverPod = (orderId: string, payload: DriverPodConfirmPayload) => {
     setOrders((prev) =>
       prev.map((o) =>
         o.id === orderId
           ? {
               ...o,
               status: 'delivered',
-              pod_image_url: imageUrl,
-              pod_has_breakage: hasBreakage,
-              pod_breakage_note: breakageNote,
+              paid_amount: o.paid_amount + payload.codCollectedAmount,
+              pod_image_url: payload.previewDataUrl || o.pod_image_url,
+              pod_gps_lat: payload.gpsLat,
+              pod_gps_lng: payload.gpsLng,
+              pod_gps_accuracy_m: payload.gpsAccuracyM,
+              pod_location_text: payload.locationText,
+              pod_driver_name_snapshot: currentUser.full_name,
+              pod_cod_collected_amount: payload.codCollectedAmount,
+              pod_cod_payment_method: payload.codPaymentMethod,
+              pod_has_breakage: payload.hasBreakage,
+              pod_breakage_note: payload.breakageNote,
+              pod_captured_at: payload.capturedAt,
               delivered_at: new Date().toISOString(),
             }
           : o
@@ -559,7 +595,7 @@ export default function BranchOperationsApp() {
         <div className="max-w-7xl mx-auto px-4 flex gap-1 overflow-x-auto border-t border-slate-100">
           {perms.canCreateEditOrders && (
             <button
-              onClick={() => setActiveTab('sales')}
+              onClick={() => setSelectedTab('sales')}
               className={`px-4 py-2.5 text-xs font-semibold flex items-center gap-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
                 activeTab === 'sales'
                   ? 'border-slate-900 text-slate-900'
@@ -573,7 +609,7 @@ export default function BranchOperationsApp() {
 
           {perms.canWarehouseExportImport && (
             <button
-              onClick={() => setActiveTab('warehouse')}
+              onClick={() => setSelectedTab('warehouse')}
               className={`px-4 py-2.5 text-xs font-semibold flex items-center gap-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
                 activeTab === 'warehouse'
                   ? 'border-slate-900 text-slate-900'
@@ -587,7 +623,7 @@ export default function BranchOperationsApp() {
 
           {(perms.canDeliverAndUploadPOD || currentUser.role === 'branch_manager') && (
             <button
-              onClick={() => setActiveTab('driver')}
+              onClick={() => setSelectedTab('driver')}
               className={`px-4 py-2.5 text-xs font-semibold flex items-center gap-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
                 activeTab === 'driver'
                   ? 'border-slate-900 text-slate-900'
@@ -601,7 +637,7 @@ export default function BranchOperationsApp() {
 
           {perms.canViewExecutiveReport && (
             <button
-              onClick={() => setActiveTab('manager_report')}
+              onClick={() => setSelectedTab('manager_report')}
               className={`px-4 py-2.5 text-xs font-semibold flex items-center gap-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
                 activeTab === 'manager_report'
                   ? 'border-slate-900 text-slate-900'
@@ -646,6 +682,9 @@ export default function BranchOperationsApp() {
             lots={lots}
             orders={orders}
             inventoryTxs={inventoryTxs}
+            drivers={drivers}
+            activeDriverLoads={activeDriverLoads}
+            canImportCatalog={perms.canImportCatalog}
             onConfirmExport={handleWarehouseExport}
             onImportStock={handleImportStock}
             onStocktakeAdjust={handleStocktakeAdjust}
@@ -655,8 +694,11 @@ export default function BranchOperationsApp() {
         {activeTab === 'driver' &&
           (perms.canDeliverAndUploadPOD || currentUser.role === 'branch_manager') && (
             <DriverPodWorkspace
+              currentUser={currentUser}
               orders={orders}
               products={products}
+              drivers={drivers}
+              onAcceptOrder={handleDriverAcceptOrder}
               onConfirmDelivery={handleDriverPod}
             />
           )}
