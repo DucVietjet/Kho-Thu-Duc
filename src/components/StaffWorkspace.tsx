@@ -22,7 +22,7 @@ import { ROLE_LABELS, type UserProfile, type UserRole } from '@/types/domain';
 
 interface StaffWorkspaceProps {
   staffList: UserProfile[];
-  branchId: string;
+  branchId?: string;
   currentUserId: string;
   onUpdateStaff: (id: string, patch: StaffProfilePatch) => Promise<void> | void;
 }
@@ -75,7 +75,7 @@ function isStaffActive(user: UserProfile): boolean {
 
 interface PendingUserCardProps {
   user: UserProfile;
-  branchId: string;
+  branchId?: string;
   onApprove: (id: string, patch: StaffProfilePatch) => Promise<void> | void;
 }
 
@@ -116,8 +116,9 @@ function PendingUserCard({ user, branchId, onApprove }: PendingUserCardProps) {
 
     setSubmitting(true);
     try {
+      const resolvedBranchId = branchId?.trim() || user.branch_id?.trim() || '';
       const patch: StaffProfilePatch = {
-        branch_id: branchId,
+        ...(resolvedBranchId ? { branch_id: resolvedBranchId } : {}),
         role,
         phone: phone.trim() || null,
         is_active: true,
@@ -352,7 +353,7 @@ function StaffEditModal({ user, isSelf, onClose, onSave }: StaffEditModalProps) 
     setSaving(true);
     try {
       const patch: StaffProfilePatch = {
-        role,
+        role: isSelf ? user.role : role,
         phone: phone.trim() || null,
         is_active: isSelf ? true : isActive,
         monthly_sales_target: showTargetField ? parsedTarget : 0,
@@ -429,8 +430,9 @@ function StaffEditModal({ user, isSelf, onClose, onSave }: StaffEditModalProps) 
             <select
               id="edit-staff-role"
               value={role}
+              disabled={isSelf}
               onChange={(e) => setRole(e.target.value as AssignableRole)}
-              className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 cursor-pointer"
+              className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 cursor-pointer disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed"
             >
               {ASSIGNABLE_ROLES.map((r) => (
                 <option key={r} value={r}>
@@ -556,7 +558,7 @@ function StaffEditModal({ user, isSelf, onClose, onSave }: StaffEditModalProps) 
             {isSelf && (
               <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Bạn không thể tự khóa tài khoản đang đăng nhập.</span>
+                <span>Bạn không thể tự thay đổi vai trò hoặc tự khóa tài khoản đang đăng nhập.</span>
               </p>
             )}
           </div>

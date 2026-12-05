@@ -1,18 +1,43 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
 import { Layers, AlertCircle } from 'lucide-react';
 
+const LOGIN_ERROR_MESSAGES: Record<string, string> = {
+  oauth_failed:
+    'Đăng nhập Google thất bại hoặc đã bị hủy. Vui lòng thử lại.',
+  inactive:
+    'Tài khoản của bạn hiện đang bị khóa. Vui lòng liên hệ Trưởng chi nhánh để mở lại.',
+};
+
+const emptySubscribe = () => () => {};
+
+function getUrlLoginError(): string | null {
+  const params = new URLSearchParams(window.location.search);
+  const errorCode = params.get('error')?.trim();
+  if (!errorCode) return null;
+  return (
+    LOGIN_ERROR_MESSAGES[errorCode] ||
+    'Không thể hoàn tất đăng nhập. Vui lòng thử lại.'
+  );
+}
+
 export default function LoginPage() {
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null | undefined>(undefined);
+  const urlError = useSyncExternalStore(
+    emptySubscribe,
+    getUrlLoginError,
+    () => null
+  );
+  const error = actionError === undefined ? urlError : actionError;
   const configured = isSupabaseConfigured();
 
   const handleGoogleOAuth = async () => {
-    setError(null);
+    setActionError(null);
     if (!configured) {
-      setError('Hệ thống chưa được cấu hình kết nối Supabase. Vui lòng kiểm tra biến môi trường.');
+      setActionError('Hệ thống chưa được cấu hình kết nối Supabase. Vui lòng kiểm tra biến môi trường.');
       return;
     }
     setLoading(true);
@@ -25,7 +50,7 @@ export default function LoginPage() {
       },
     });
     if (authError) {
-      setError(authError.message);
+      setActionError(authError.message);
       setLoading(false);
     }
   };
