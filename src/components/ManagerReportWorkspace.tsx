@@ -20,8 +20,9 @@ import {
   Shield,
   Users,
   AlertTriangle,
-  RotateCcw,
   Network,
+  Check,
+  X,
 } from 'lucide-react';
 
 interface ManagerReportWorkspaceProps {
@@ -366,16 +367,26 @@ export default function ManagerReportWorkspace({
             <tbody className="divide-y divide-slate-100">
               {(['branch_manager', 'sales', 'warehouse', 'driver'] as const).map((role) => {
                 const p = ROLE_PERMISSIONS[role];
+                const renderPerm = (allowed: boolean, label: string) =>
+                  allowed ? (
+                    <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-emerald-50 text-emerald-700" aria-label={`${label}: Có quyền`}>
+                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-slate-100 text-slate-400" aria-label={`${label}: Không có quyền`}>
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </span>
+                  );
                 return (
                   <tr key={role}>
                     <td className="px-4 py-2.5 text-left font-semibold text-slate-900">
                       {ROLE_LABELS[role]}
                     </td>
-                    <td>{p.canUseZaloAI ? '✅' : '❌'}</td>
-                    <td>{p.canApproveReturnsAndBreakage ? '✅' : '❌'}</td>
-                    <td>{p.canWarehouseExportImport ? '✅' : '❌'}</td>
-                    <td>{p.canDeliverAndUploadPOD ? '✅' : '❌'}</td>
-                    <td>{p.canViewExecutiveReport ? '✅' : '❌'}</td>
+                    <td>{renderPerm(p.canUseZaloAI, 'AI Zalo')}</td>
+                    <td>{renderPerm(p.canApproveReturnsAndBreakage, 'Duyệt Hoàn/Vỡ')}</td>
+                    <td>{renderPerm(p.canWarehouseExportImport, 'Xuất/Nhập kho')}</td>
+                    <td>{renderPerm(p.canDeliverAndUploadPOD, 'Giao hàng POD')}</td>
+                    <td>{renderPerm(p.canViewExecutiveReport, 'Báo cáo Tổng')}</td>
                   </tr>
                 );
               })}

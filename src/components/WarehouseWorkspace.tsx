@@ -122,35 +122,35 @@ export default function WarehouseWorkspace({
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         <button
           onClick={() => setSubTab('export_queue')}
-          className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+          className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
             subTab === 'export_queue'
-              ? 'bg-slate-900 text-white'
+              ? 'bg-[#334155] text-white'
               : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
           }`}
         >
-          <PackageCheck className="w-4 h-4" />
+          <PackageCheck className="w-4 h-4" aria-hidden="true" />
           Xuất kho ({pendingOrders.length})
         </button>
         <button
           onClick={() => setSubTab('stock_lots')}
-          className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+          className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
             subTab === 'stock_lots'
-              ? 'bg-slate-900 text-white'
+              ? 'bg-[#334155] text-white'
               : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
           }`}
         >
-          <Boxes className="w-4 h-4" />
+          <Boxes className="w-4 h-4" aria-hidden="true" />
           Tồn kho & Kiểm kê
         </button>
         <button
           onClick={() => setSubTab('import_history')}
-          className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+          className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
             subTab === 'import_history'
-              ? 'bg-slate-900 text-white'
+              ? 'bg-[#334155] text-white'
               : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
           }`}
         >
-          <History className="w-4 h-4" />
+          <History className="w-4 h-4" aria-hidden="true" />
           Nhập kho & Thẻ kho
         </button>
       </div>
@@ -209,7 +209,7 @@ export default function WarehouseWorkspace({
                     <button
                       onClick={() => onConfirmExport(ord.id)}
                       disabled={!canExport}
-                      className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-semibold text-xs shrink-0 cursor-pointer"
+                      className="min-h-[44px] px-4 py-2 rounded-lg bg-[#059669] hover:bg-emerald-700 disabled:bg-slate-300 text-white font-semibold text-xs shrink-0 transition-colors duration-150 cursor-pointer"
                     >
                       {canExport ? 'Xác nhận Xuất kho' : 'Thiếu tồn kho'}
                     </button>

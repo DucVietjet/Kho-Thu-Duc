@@ -102,9 +102,9 @@ export default function DriverPodWorkspace({
                     onClick={() =>
                       setSelectedOrderId(selectedOrderId === ord.id ? null : ord.id)
                     }
-                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm cursor-pointer shrink-0"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#334155] hover:bg-slate-800 text-white font-semibold text-sm transition-colors duration-150 cursor-pointer shrink-0"
                   >
-                    <Camera className="w-4 h-4" />
+                    <Camera className="w-4 h-4" aria-hidden="true" />
                     Báo cáo Giao hàng (POD)
                   </button>
                 </div>
