@@ -1,0 +1,1300 @@
+import { createClient } from '@/lib/supabase/client';
+import type {
+  AdjustmentRequest,
+  AdjustmentRequestStatus,
+  AdjustmentRequestType,
+  AuditLog,
+  Branch,
+  BranchExpense,
+  BranchExpenseType,
+  CashflowTransaction,
+  CodPaymentMethod,
+  Customer,
+  CustomerType,
+  DeliveryPodInput,
+  InventoryTransaction,
+  InventoryTxType,
+  Order,
+  OrderItem,
+  OrderStatus,
+  PaymentMethod,
+  ReturnRecord,
+  TileLot,
+  TileProduct,
+  UserProfile,
+  UserRole,
+} from '@/types/domain';
+
+export interface BranchSnapshot {
+  branch: Branch | null;
+  staffList: UserProfile[];
+  products: TileProduct[];
+  lots: TileLot[];
+  customers: Customer[];
+  orders: Order[];
+  inventoryTxs: InventoryTransaction[];
+  adjustmentRequests: AdjustmentRequest[];
+  expenses: BranchExpense[];
+  returns: ReturnRecord[];
+  cashflow: CashflowTransaction[];
+  auditLogs: AuditLog[];
+}
+
+export interface CreateOrderItemInput {
+  product_id: string;
+  lot_id: string;
+  qty_boxes: number;
+  unit_price?: number;
+  item_type?: 'normal' | 'addon' | 'breakage_replacement';
+}
+
+export interface CreateOrderRpcInput {
+  branchId: string;
+  salesId: string;
+  customerId?: string | null;
+  customerName: string;
+  customerPhone?: string | null;
+  deliveryAddress?: string | null;
+  source?: 'manual' | 'zalo_ai';
+  zaloRawMessage?: string | null;
+  depositAmount?: number;
+  depositPaymentMethod?: PaymentMethod;
+  notes?: string | null;
+  items: CreateOrderItemInput[];
+  actorId?: string | null;
+}
+
+export interface CreateOrderRpcResult {
+  id: string;
+  order_id: string;
+  order_code: string;
+  customer_id: string | null;
+  total_amount: number;
+  total_weight_kg: number;
+}
+
+export interface CreateAdjustmentRequestInput {
+  branchId: string;
+  orderId: string;
+  productId: string;
+  lotId: string;
+  requestType: AdjustmentRequestType;
+  qtyBoxes: number;
+  unitPrice?: number;
+  note?: string | null;
+  requestedBy: string;
+}
+
+export interface CollectCustomerDebtInput {
+  branchId: string;
+  orderId?: string | null;
+  customerId?: string | null;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  actorId: string;
+  note?: string | null;
+}
+
+export interface RecordOperatingExpenseInput {
+  branchId: string;
+  expenseType: BranchExpenseType;
+  amount: number;
+  description: string;
+  actorId: string;
+  paymentMethod?: PaymentMethod;
+  expenseDate?: string;
+  orderId?: string | null;
+}
+
+export interface StaffProfilePatch {
+  branch_id?: string | null;
+  role?: UserRole;
+  full_name?: string;
+  phone?: string | null;
+  monthly_sales_target?: number;
+  vehicle_plate?: string | null;
+  vehicle_capacity_kg?: number | null;
+  is_active?: boolean;
+}
+
+export interface BulkProductUpsertInput {
+  sku: string;
+  name: string;
+  size_label: string;
+  material?: string;
+  surface?: string;
+  sqm_per_box: number;
+  pieces_per_box: number;
+  weight_kg_per_box: number;
+  retail_price: number;
+  contractor_price: number;
+  cost_price?: number;
+  image_url?: string;
+  external_ref_id?: string;
+  is_active?: boolean;
+}
+
+export interface BulkCustomerUpsertInput {
+  name: string;
+  phone: string;
+  address?: string | null;
+  customer_type?: CustomerType;
+  assigned_sales_id?: string | null;
+  external_ref_id?: string | null;
+}
+
+export interface BulkImportTileLotRowInput {
+  product_id?: string;
+  sku?: string;
+  lot_code: string;
+  shade_tone?: string;
+  qty: number;
+}
+
+interface SupabaseErrorLike {
+  message?: string;
+  details?: string | null;
+  hint?: string | null;
+  code?: string;
+}
+
+interface RawOrderItemRow {
+  id: string;
+  order_id?: string;
+  product_id: string;
+  lot_id: string | null;
+  qty_boxes: number | string;
+  unit_price: number | string;
+  line_total: number | string;
+  item_type?: string | null;
+  created_at?: string;
+}
+
+interface RawDeliveryPodRow {
+  id: string;
+  order_id: string;
+  driver_id?: string | null;
+  driver_name_snapshot?: string | null;
+  image_url: string;
+  gps_lat?: number | string | null;
+  gps_lng?: number | string | null;
+  gps_accuracy_m?: number | string | null;
+  location_text?: string | null;
+  cod_collected_amount?: number | string | null;
+  cod_payment_method?: string | null;
+  has_breakage?: boolean | null;
+  breakage_note?: string | null;
+  breakage_image_url?: string | null;
+  captured_at?: string | null;
+  delivered_at?: string | null;
+}
+
+interface RawOrderRow {
+  id: string;
+  branch_id: string;
+  order_code: string;
+  customer_id?: string | null;
+  customer_name?: string | null;
+  customer_phone?: string | null;
+  delivery_address?: string | null;
+  sales_id?: string | null;
+  driver_id?: string | null;
+  status: OrderStatus;
+  source?: string | null;
+  zalo_raw_message?: string | null;
+  total_amount?: number | string | null;
+  deposit_amount?: number | string | null;
+  paid_amount?: number | string | null;
+  total_weight_kg?: number | string | null;
+  notes?: string | null;
+  assigned_at?: string | null;
+  picked_up_at?: string | null;
+  created_at: string;
+  updated_at?: string | null;
+  order_items?: RawOrderItemRow[] | null;
+  delivery_pods?: RawDeliveryPodRow[] | null;
+}
+
+/**
+ * Chuyển đổi lỗi Supabase/Postgres sang thông báo tiếng Việt dễ hiểu cho nhân sự chi nhánh.
+ */
+export function formatSupabaseError(error: unknown, fallbackMessage: string): string {
+  if (!error) return fallbackMessage;
+
+  const errObj = error as SupabaseErrorLike;
+  const rawMessage =
+    typeof error === 'string'
+      ? error
+      : errObj?.message || (error instanceof Error ? error.message : '');
+
+  if (!rawMessage) return fallbackMessage;
+
+  const lower = rawMessage.toLowerCase();
+
+  // Giữ nguyên thông báo tiếng Việt đã được thiết kế sẵn trong SQL RPC
+  if (/[àáảãạăắằẳẵặâấầẩẫậđèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵ]/i.test(rawMessage)) {
+    return rawMessage;
+  }
+
+  if (lower.includes('jwt') || lower.includes('not authenticated') || errObj?.code === 'PGRST301') {
+    return 'Phiên đăng nhập đã hết hạn hoặc chưa xác thực. Vui lòng đăng nhập lại.';
+  }
+
+  if (
+    lower.includes('row-level security') ||
+    lower.includes('permission denied') ||
+    errObj?.code === '42501'
+  ) {
+    return 'Bạn không có quyền thực hiện thao tác này trên dữ liệu chi nhánh.';
+  }
+
+  if (lower.includes('duplicate key') || errObj?.code === '23505') {
+    return 'Dữ liệu bị trùng lặp (mã SKU, mã lô, mã đơn hoặc số điện thoại đã tồn tại).';
+  }
+
+  if (lower.includes('foreign key') || errObj?.code === '23503') {
+    return 'Không thể lưu do dữ liệu liên kết (sản phẩm, lô hoặc khách hàng) không tồn tại.';
+  }
+
+  if (lower.includes('check constraint') || errObj?.code === '23514') {
+    return 'Giá trị nhập không hợp lệ (kiểm tra số lượng, đơn giá hoặc trạng thái).';
+  }
+
+  if (lower.includes('bucket not found')) {
+    return 'Chưa tìm thấy kho lưu trữ ảnh trên Supabase Storage. Vui lòng kiểm tra cấu hình bucket.';
+  }
+
+  if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('fetch failed')) {
+    return 'Mất kết nối tới máy chủ Supabase. Vui lòng kiểm tra mạng và thử lại.';
+  }
+
+  return `${fallbackMessage}: ${rawMessage}`;
+}
+
+function throwIfError(error: unknown, fallbackMessage: string): void {
+  if (error) {
+    throw new Error(formatSupabaseError(error, fallbackMessage));
+  }
+}
+
+function mapUserProfileRow(row: Record<string, unknown>): UserProfile {
+  return {
+    id: String(row.id),
+    branch_id: row.branch_id ? String(row.branch_id) : '',
+    full_name: String(row.full_name ?? ''),
+    email: String(row.email ?? ''),
+    avatar_url: row.avatar_url ? String(row.avatar_url) : undefined,
+    phone: row.phone ? String(row.phone) : undefined,
+    role: (row.role as UserRole) || 'pending',
+    monthly_sales_target: Number(row.monthly_sales_target ?? 0),
+    vehicle_plate: row.vehicle_plate ? String(row.vehicle_plate) : undefined,
+    vehicle_capacity_kg:
+      row.vehicle_capacity_kg !== null && row.vehicle_capacity_kg !== undefined
+        ? Number(row.vehicle_capacity_kg)
+        : 1500,
+    is_active: row.is_active !== undefined && row.is_active !== null ? Boolean(row.is_active) : true,
+    created_at: row.created_at ? String(row.created_at) : undefined,
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+function mapBranchRow(row: Record<string, unknown>): Branch {
+  return {
+    id: String(row.id),
+    code: String(row.code ?? ''),
+    name: String(row.name ?? ''),
+    address: row.address ? String(row.address) : undefined,
+    phone: row.phone ? String(row.phone) : undefined,
+    monthly_target: Number(row.monthly_target ?? 0),
+    external_ref_id: row.external_ref_id ? String(row.external_ref_id) : undefined,
+    sync_status: (row.sync_status as Branch['sync_status']) ?? undefined,
+    created_at: row.created_at ? String(row.created_at) : undefined,
+  };
+}
+
+function mapProductRow(row: Record<string, unknown>, costPrice?: number): TileProduct {
+  return {
+    id: String(row.id),
+    sku: String(row.sku ?? ''),
+    name: String(row.name ?? ''),
+    size_label: String(row.size_label ?? ''),
+    material: String(row.material ?? 'Porcelain'),
+    surface: String(row.surface ?? ''),
+    sqm_per_box: Number(row.sqm_per_box ?? 1.44),
+    pieces_per_box: Number(row.pieces_per_box ?? 4),
+    weight_kg_per_box: Number(row.weight_kg_per_box ?? 0),
+    retail_price: Number(row.retail_price ?? 0),
+    contractor_price: Number(row.contractor_price ?? 0),
+    cost_price: costPrice,
+    image_url: row.image_url ? String(row.image_url) : undefined,
+    external_ref_id: row.external_ref_id ? String(row.external_ref_id) : undefined,
+    is_active: row.is_active !== undefined && row.is_active !== null ? Boolean(row.is_active) : true,
+    created_at: row.created_at ? String(row.created_at) : undefined,
+  };
+}
+
+function mapTileLotRow(row: Record<string, unknown>): TileLot {
+  return {
+    id: String(row.id),
+    branch_id: String(row.branch_id),
+    product_id: String(row.product_id),
+    lot_code: String(row.lot_code ?? ''),
+    shade_tone: row.shade_tone ? String(row.shade_tone) : '',
+    qty_on_hand: Number(row.qty_on_hand ?? 0),
+    qty_reserved: Number(row.qty_reserved ?? 0),
+    created_at: row.created_at ? String(row.created_at) : undefined,
+  };
+}
+
+function mapCustomerRow(row: Record<string, unknown>): Customer {
+  return {
+    id: String(row.id),
+    branch_id: String(row.branch_id),
+    name: String(row.name ?? ''),
+    phone: String(row.phone ?? ''),
+    address: row.address ? String(row.address) : undefined,
+    customer_type: (row.customer_type as CustomerType) || 'homeowner',
+    assigned_sales_id: row.assigned_sales_id ? String(row.assigned_sales_id) : undefined,
+    debt_balance: Number(row.debt_balance ?? 0),
+    external_ref_id: row.external_ref_id ? String(row.external_ref_id) : undefined,
+    created_at: String(row.created_at ?? new Date().toISOString()),
+  };
+}
+
+function pickLatestPod(pods?: RawDeliveryPodRow[] | null): RawDeliveryPodRow | undefined {
+  if (!pods || pods.length === 0) return undefined;
+  if (pods.length === 1) return pods[0];
+  return [...pods].sort((a, b) => {
+    const tA = new Date(a.delivered_at || a.captured_at || 0).getTime();
+    const tB = new Date(b.delivered_at || b.captured_at || 0).getTime();
+    return tB - tA;
+  })[0];
+}
+
+function mapOrderRow(row: RawOrderRow, staffMap: Map<string, UserProfile>): Order {
+  const latestPod = pickLatestPod(row.delivery_pods);
+  const salesId = row.sales_id ? String(row.sales_id) : '';
+  const driverId = row.driver_id ? String(row.driver_id) : undefined;
+
+  const salesName = salesId
+    ? staffMap.get(salesId)?.full_name || 'NVKD chi nhánh'
+    : '';
+  const driverName = driverId
+    ? staffMap.get(driverId)?.full_name ||
+      (latestPod?.driver_name_snapshot ? String(latestPod.driver_name_snapshot) : undefined) ||
+      'Tài xế chi nhánh'
+    : latestPod?.driver_name_snapshot
+      ? String(latestPod.driver_name_snapshot)
+      : undefined;
+
+  const items: OrderItem[] = (row.order_items || []).map((item) => ({
+    id: String(item.id),
+    order_id: item.order_id ? String(item.order_id) : row.id,
+    product_id: String(item.product_id),
+    lot_id: item.lot_id ? String(item.lot_id) : '',
+    qty_boxes: Number(item.qty_boxes ?? 0),
+    unit_price: Number(item.unit_price ?? 0),
+    line_total: Number(item.line_total ?? 0),
+    item_type:
+      item.item_type === 'addon' || item.item_type === 'breakage_replacement'
+        ? item.item_type
+        : 'normal',
+    created_at: item.created_at ? String(item.created_at) : undefined,
+  }));
+
+  const parseNullableNumber = (val: number | string | null | undefined): number | null | undefined => {
+    if (val === undefined) return undefined;
+    if (val === null) return null;
+    const num = Number(val);
+    return Number.isNaN(num) ? null : num;
+  };
+
+  return {
+    id: String(row.id),
+    branch_id: String(row.branch_id),
+    order_code: String(row.order_code ?? ''),
+    customer_id: row.customer_id ? String(row.customer_id) : undefined,
+    customer_name: String(row.customer_name ?? ''),
+    customer_phone: String(row.customer_phone ?? ''),
+    delivery_address: String(row.delivery_address ?? ''),
+    sales_id: salesId,
+    sales_name: salesName,
+    driver_id: driverId,
+    driver_name: driverName,
+    status: row.status,
+    source: row.source === 'zalo_ai' ? 'zalo_ai' : 'manual',
+    zalo_raw_message: row.zalo_raw_message ? String(row.zalo_raw_message) : undefined,
+    total_amount: Number(row.total_amount ?? 0),
+    deposit_amount: Number(row.deposit_amount ?? 0),
+    paid_amount: Number(row.paid_amount ?? 0),
+    total_weight_kg: Number(row.total_weight_kg ?? 0),
+    notes: row.notes ? String(row.notes) : undefined,
+    assigned_at: row.assigned_at ? String(row.assigned_at) : undefined,
+    picked_up_at: row.picked_up_at ? String(row.picked_up_at) : undefined,
+    items,
+    pod_image_url: latestPod?.image_url ? String(latestPod.image_url) : undefined,
+    pod_has_breakage:
+      latestPod?.has_breakage !== undefined && latestPod?.has_breakage !== null
+        ? Boolean(latestPod.has_breakage)
+        : undefined,
+    pod_breakage_note: latestPod?.breakage_note ? String(latestPod.breakage_note) : undefined,
+    pod_breakage_image_url: latestPod?.breakage_image_url
+      ? String(latestPod.breakage_image_url)
+      : undefined,
+    pod_gps_lat: latestPod ? parseNullableNumber(latestPod.gps_lat) : undefined,
+    pod_gps_lng: latestPod ? parseNullableNumber(latestPod.gps_lng) : undefined,
+    pod_gps_accuracy_m: latestPod ? parseNullableNumber(latestPod.gps_accuracy_m) : undefined,
+    pod_location_text: latestPod?.location_text ? String(latestPod.location_text) : undefined,
+    pod_driver_name_snapshot: latestPod?.driver_name_snapshot
+      ? String(latestPod.driver_name_snapshot)
+      : undefined,
+    pod_cod_collected_amount:
+      latestPod && latestPod.cod_collected_amount !== undefined && latestPod.cod_collected_amount !== null
+        ? Number(latestPod.cod_collected_amount)
+        : undefined,
+    pod_cod_payment_method: latestPod?.cod_payment_method
+      ? (latestPod.cod_payment_method as CodPaymentMethod)
+      : undefined,
+    pod_captured_at: latestPod?.captured_at ? String(latestPod.captured_at) : undefined,
+    delivered_at: latestPod?.delivered_at ? String(latestPod.delivered_at) : undefined,
+    created_at: String(row.created_at),
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+function mapAdjustmentRequestRow(
+  row: Record<string, unknown>,
+  ordersMap?: Map<string, Order>,
+  productsMap?: Map<string, TileProduct>,
+  lotsMap?: Map<string, TileLot>,
+  staffMap?: Map<string, UserProfile>
+): AdjustmentRequest {
+  const orderId = String(row.order_id);
+  const productId = String(row.product_id);
+  const lotId = String(row.lot_id);
+  const requestedBy = row.requested_by ? String(row.requested_by) : undefined;
+  const reviewedBy = row.reviewed_by ? String(row.reviewed_by) : undefined;
+
+  const order = ordersMap?.get(orderId);
+  const product = productsMap?.get(productId);
+  const lot = lotsMap?.get(lotId);
+
+  return {
+    id: String(row.id),
+    branch_id: String(row.branch_id),
+    order_id: orderId,
+    order_code: order?.order_code,
+    product_id: productId,
+    product_sku: product?.sku,
+    product_name: product?.name,
+    lot_id: lotId,
+    lot_code: lot?.lot_code,
+    request_type: row.request_type as AdjustmentRequestType,
+    qty_boxes: Number(row.qty_boxes ?? 0),
+    unit_price: Number(row.unit_price ?? 0),
+    note: row.note ? String(row.note) : undefined,
+    status: (row.status as AdjustmentRequestStatus) || 'pending',
+    requested_by: requestedBy,
+    requested_by_name: requestedBy ? staffMap?.get(requestedBy)?.full_name : undefined,
+    reviewed_by: reviewedBy,
+    reviewed_by_name: reviewedBy ? staffMap?.get(reviewedBy)?.full_name : undefined,
+    reviewed_at: row.reviewed_at ? String(row.reviewed_at) : undefined,
+    created_at: String(row.created_at ?? new Date().toISOString()),
+  };
+}
+
+/**
+ * Lấy hồ sơ người dùng hiện tại từ user_profiles.
+ */
+export async function fetchCurrentUserProfile(userId: string): Promise<UserProfile | null> {
+  const supabase = createClient();
+  const { data, error } = await supabase
+    .from('user_profiles')
+    .select('*')
+    .eq('id', userId)
+    .maybeSingle();
+
+  throwIfError(error, 'Không thể tải thông tin tài khoản');
+  return data ? mapUserProfileRow(data as Record<string, unknown>) : null;
+}
+
+/**
+ * Tải toàn bộ snapshot vận hành của chi nhánh theo đúng phân quyền RLS từng vai trò.
+ * TUYỆT ĐỐI chỉ truy vấn product_costs khi role === 'branch_manager'.
+ */
+export async function fetchBranchSnapshot(
+  branchId: string,
+  role: UserRole
+): Promise<BranchSnapshot> {
+  if (!branchId || role === 'pending') {
+    return {
+      branch: null,
+      staffList: [],
+      products: [],
+      lots: [],
+      customers: [],
+      orders: [],
+      inventoryTxs: [],
+      adjustmentRequests: [],
+      expenses: [],
+      returns: [],
+      cashflow: [],
+      auditLogs: [],
+    };
+  }
+
+  const supabase = createClient();
+  const isManager = role === 'branch_manager';
+  const canReadCustomersAndReturns = isManager || role === 'sales';
+  const canReadWarehouseLogs = isManager || role === 'sales' || role === 'warehouse';
+
+  const staffQuery = isManager
+    ? supabase
+        .from('user_profiles')
+        .select('*')
+        .or(`branch_id.eq.${branchId},and(role.eq.pending,branch_id.is.null)`)
+        .order('created_at', { ascending: false })
+    : supabase.from('user_profiles').select('*').eq('branch_id', branchId);
+
+  const [
+    branchRes,
+    staffRes,
+    productsRes,
+    productCostsRes,
+    lotsRes,
+    customersRes,
+    ordersRes,
+    inventoryRes,
+    adjustmentRes,
+    expensesRes,
+    returnsRes,
+    cashflowRes,
+    auditRes,
+  ] = await Promise.all([
+    supabase.from('branches').select('*').eq('id', branchId).maybeSingle(),
+    staffQuery,
+    supabase.from('products').select('*').order('sku', { ascending: true }),
+    isManager
+      ? supabase.from('product_costs').select('product_id, cost_price')
+      : Promise.resolve({ data: null, error: null }),
+    supabase.from('tile_lots').select('*').eq('branch_id', branchId).order('lot_code', { ascending: true }),
+    canReadCustomersAndReturns
+      ? supabase.from('customers').select('*').eq('branch_id', branchId).order('created_at', { ascending: false })
+      : Promise.resolve({ data: [], error: null }),
+    supabase
+      .from('orders')
+      .select('*, order_items(*), delivery_pods(*)')
+      .eq('branch_id', branchId)
+      .order('created_at', { ascending: false }),
+    canReadWarehouseLogs
+      ? supabase
+          .from('inventory_transactions')
+          .select('*')
+          .eq('branch_id', branchId)
+          .order('created_at', { ascending: false })
+          .limit(200)
+      : Promise.resolve({ data: [], error: null }),
+    canReadWarehouseLogs
+      ? supabase
+          .from('adjustment_requests')
+          .select('*')
+          .eq('branch_id', branchId)
+          .order('created_at', { ascending: false })
+      : Promise.resolve({ data: [], error: null }),
+    isManager
+      ? supabase
+          .from('branch_expenses')
+          .select('*')
+          .eq('branch_id', branchId)
+          .order('expense_date', { ascending: false })
+          .order('created_at', { ascending: false })
+      : Promise.resolve({ data: [], error: null }),
+    canReadCustomersAndReturns
+      ? supabase
+          .from('return_records')
+          .select('*')
+          .eq('branch_id', branchId)
+          .order('created_at', { ascending: false })
+      : Promise.resolve({ data: [], error: null }),
+    isManager
+      ? supabase
+          .from('cashflow_transactions')
+          .select('*')
+          .eq('branch_id', branchId)
+          .order('tx_date', { ascending: false })
+          .order('created_at', { ascending: false })
+      : Promise.resolve({ data: [], error: null }),
+    isManager
+      ? supabase
+          .from('audit_logs')
+          .select('*')
+          .eq('branch_id', branchId)
+          .order('created_at', { ascending: false })
+          .limit(100)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  throwIfError(branchRes.error, 'Không thể tải thông tin chi nhánh');
+  throwIfError(staffRes.error, 'Không thể tải danh sách nhân sự');
+  throwIfError(productsRes.error, 'Không thể tải danh mục gạch');
+  if (isManager) {
+    throwIfError(productCostsRes.error, 'Không thể tải bảng giá vốn');
+  }
+  throwIfError(lotsRes.error, 'Không thể tải tồn kho theo lô');
+  throwIfError(customersRes.error, 'Không thể tải danh sách khách hàng');
+  throwIfError(ordersRes.error, 'Không thể tải danh sách đơn hàng');
+  throwIfError(inventoryRes.error, 'Không thể tải thẻ kho');
+  throwIfError(adjustmentRes.error, 'Không thể tải phiếu yêu cầu điều chỉnh');
+  throwIfError(expensesRes.error, 'Không thể tải chi phí vận hành');
+  throwIfError(returnsRes.error, 'Không thể tải lịch sử hoàn hàng');
+  throwIfError(cashflowRes.error, 'Không thể tải sổ dòng tiền');
+  throwIfError(auditRes.error, 'Không thể tải nhật ký kiểm toán');
+
+  const branch = branchRes.data
+    ? mapBranchRow(branchRes.data as Record<string, unknown>)
+    : null;
+
+  const staffList = ((staffRes.data || []) as Record<string, unknown>[]).map(mapUserProfileRow);
+  const staffMap = new Map<string, UserProfile>(staffList.map((s) => [s.id, s]));
+
+  const costMap = new Map<string, number>();
+  if (isManager && productCostsRes.data) {
+    for (const c of productCostsRes.data as Array<{ product_id: string; cost_price: number | string }>) {
+      costMap.set(String(c.product_id), Number(c.cost_price ?? 0));
+    }
+  }
+
+  const products = ((productsRes.data || []) as Record<string, unknown>[]).map((p) => {
+    const id = String(p.id);
+    const costPrice = isManager ? costMap.get(id) ?? 0 : undefined;
+    return mapProductRow(p, costPrice);
+  });
+  const productsMap = new Map<string, TileProduct>(products.map((p) => [p.id, p]));
+
+  const lots = ((lotsRes.data || []) as Record<string, unknown>[]).map(mapTileLotRow);
+  const lotsMap = new Map<string, TileLot>(lots.map((l) => [l.id, l]));
+
+  const customers = ((customersRes.data || []) as Record<string, unknown>[]).map(mapCustomerRow);
+
+  const orders = ((ordersRes.data || []) as RawOrderRow[]).map((o) => mapOrderRow(o, staffMap));
+  const ordersMap = new Map<string, Order>(orders.map((o) => [o.id, o]));
+
+  const inventoryTxs: InventoryTransaction[] = (
+    (inventoryRes.data || []) as Record<string, unknown>[]
+  ).map((tx) => {
+    const productId = String(tx.product_id);
+    const lotId = String(tx.lot_id);
+    const orderId = tx.order_id ? String(tx.order_id) : undefined;
+    const performedById = tx.performed_by ? String(tx.performed_by) : undefined;
+    const prod = productsMap.get(productId);
+    const lot = lotsMap.get(lotId);
+    const ord = orderId ? ordersMap.get(orderId) : undefined;
+
+    return {
+      id: String(tx.id),
+      branch_id: tx.branch_id ? String(tx.branch_id) : branchId,
+      order_id: orderId,
+      order_code: ord?.order_code,
+      product_id: productId,
+      lot_id: lotId,
+      product_sku: prod?.sku || productId.slice(0, 8),
+      lot_code: lot?.lot_code || lotId.slice(0, 8),
+      tx_type: tx.tx_type as InventoryTxType,
+      qty_change: Number(tx.qty_boxes ?? 0),
+      performed_by: performedById
+        ? staffMap.get(performedById)?.full_name || 'Nhân sự chi nhánh'
+        : 'Hệ thống',
+      performed_by_id: performedById,
+      note: tx.note ? String(tx.note) : '',
+      created_at: String(tx.created_at),
+    };
+  });
+
+  const adjustmentRequests = (
+    (adjustmentRes.data || []) as Record<string, unknown>[]
+  ).map((req) => mapAdjustmentRequestRow(req, ordersMap, productsMap, lotsMap, staffMap));
+
+  const expenses: BranchExpense[] = ((expensesRes.data || []) as Record<string, unknown>[]).map(
+    (e) => ({
+      id: String(e.id),
+      branch_id: String(e.branch_id),
+      expense_type: e.expense_type as BranchExpenseType,
+      amount: Number(e.amount ?? 0),
+      order_id: e.order_id ? String(e.order_id) : undefined,
+      description: String(e.description ?? ''),
+      created_by: e.created_by ? String(e.created_by) : undefined,
+      expense_date: String(e.expense_date ?? ''),
+      created_at: e.created_at ? String(e.created_at) : undefined,
+    })
+  );
+
+  const returns: ReturnRecord[] = ((returnsRes.data || []) as Record<string, unknown>[]).map((r) => {
+    const orderId = String(r.order_id);
+    const ord = ordersMap.get(orderId);
+    return {
+      id: String(r.id),
+      branch_id: String(r.branch_id),
+      order_id: orderId,
+      order_code: ord?.order_code || orderId.slice(0, 8),
+      product_id: String(r.product_id),
+      lot_id: String(r.lot_id),
+      qty_boxes: Number(r.qty_boxes ?? 0),
+      original_value: Number(r.original_value ?? 0),
+      refund_amount_80: Number(r.refund_amount_80 ?? 0),
+      profit_fee_20: Number(r.profit_fee_20 ?? 0),
+      processed_by: r.processed_by ? String(r.processed_by) : undefined,
+      note: r.note ? String(r.note) : '',
+      created_at: String(r.created_at),
+    };
+  });
+
+  const cashflow: CashflowTransaction[] = (
+    (cashflowRes.data || []) as Record<string, unknown>[]
+  ).map((c) => ({
+    id: String(c.id),
+    branch_id: String(c.branch_id),
+    direction: c.direction === 'out' ? 'out' : 'in',
+    category: String(c.category ?? ''),
+    payment_method: (c.payment_method as PaymentMethod) || 'bank_transfer',
+    amount: Number(c.amount ?? 0),
+    order_id: c.order_id ? String(c.order_id) : undefined,
+    customer_id: c.customer_id ? String(c.customer_id) : undefined,
+    collected_by: c.collected_by ? String(c.collected_by) : undefined,
+    note: c.note ? String(c.note) : '',
+    tx_date: String(c.tx_date ?? ''),
+    created_by: c.created_by ? String(c.created_by) : undefined,
+    created_at: c.created_at ? String(c.created_at) : undefined,
+  }));
+
+  const auditLogs: AuditLog[] = ((auditRes.data || []) as Record<string, unknown>[]).map((a) => {
+    const actorId = a.actor_id ? String(a.actor_id) : undefined;
+    return {
+      id: String(a.id),
+      branch_id: a.branch_id ? String(a.branch_id) : undefined,
+      actor_id: actorId,
+      actor_name: actorId ? staffMap.get(actorId)?.full_name || 'Nhân sự chi nhánh' : 'Hệ thống',
+      action: String(a.action ?? ''),
+      table_name: a.table_name ? String(a.table_name) : undefined,
+      record_id: a.record_id ? String(a.record_id) : undefined,
+      reason: a.reason ? String(a.reason) : '',
+      created_at: String(a.created_at),
+    };
+  });
+
+  return {
+    branch,
+    staffList,
+    products,
+    lots,
+    customers,
+    orders,
+    inventoryTxs,
+    adjustmentRequests,
+    expenses,
+    returns,
+    cashflow,
+    auditLogs,
+  };
+}
+
+/**
+ * Tạo đơn hàng mới nguyên tử: giữ tồn kho theo lô, tự gắn khách hàng & ghi nhận tiền cọc.
+ */
+export async function createOrderRpc(input: CreateOrderRpcInput): Promise<CreateOrderRpcResult> {
+  if (!input.items || input.items.length === 0) {
+    throw new Error('Đơn hàng phải có ít nhất 1 dòng gạch.');
+  }
+
+  const supabase = createClient();
+  const { data, error } = await supabase.rpc('create_branch_order', {
+    p_branch_id: input.branchId,
+    p_sales_id: input.salesId,
+    p_customer_id: input.customerId ?? null,
+    p_customer_name: input.customerName.trim(),
+    p_customer_phone: input.customerPhone?.trim() || null,
+    p_delivery_address: input.deliveryAddress?.trim() || null,
+    p_source: input.source ?? 'manual',
+    p_zalo_raw_message: input.zaloRawMessage ?? null,
+    p_deposit_amount: Math.max(0, Number(input.depositAmount ?? 0)),
+    p_deposit_payment_method: input.depositPaymentMethod ?? 'bank_transfer',
+    p_notes: input.notes ?? null,
+    p_items: input.items.map((item) => ({
+      product_id: item.product_id,
+      lot_id: item.lot_id,
+      qty_boxes: Math.trunc(item.qty_boxes),
+      unit_price: item.unit_price ?? 0,
+      item_type: item.item_type ?? 'normal',
+    })),
+    p_actor_id: input.actorId ?? input.salesId,
+  });
+
+  throwIfError(error, 'Không thể tạo đơn hàng mới');
+  return data as CreateOrderRpcResult;
+}
+
+/**
+ * Thủ kho xác nhận xuất kho & chỉ định tài xế giao hàng.
+ */
+export async function exportOrderRpc(
+  orderId: string,
+  actorId: string,
+  driverId: string
+): Promise<void> {
+  if (!driverId) {
+    throw new Error('Vui lòng chọn tài xế giao hàng trước khi xuất kho.');
+  }
+
+  const supabase = createClient();
+  const { error } = await supabase.rpc('confirm_warehouse_export', {
+    p_order_id: orderId,
+    p_actor_id: actorId,
+    p_driver_id: driverId,
+  });
+
+  throwIfError(error, 'Không thể xác nhận xuất kho');
+}
+
+/**
+ * Tài xế bấm nhận đơn đi giao (dispatched -> in_transit).
+ */
+export async function driverAcceptOrderRpc(orderId: string, driverId: string): Promise<void> {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('driver_accept_order', {
+    p_order_id: orderId,
+    p_driver_id: driverId,
+  });
+
+  throwIfError(error, 'Không thể nhận đơn đi giao');
+}
+
+/**
+ * Tài xế xác nhận đã giao hàng, lưu ảnh POD có GPS và ghi nhận thu hộ COD (nếu có).
+ */
+export async function driverConfirmDeliveryRpc(input: DeliveryPodInput): Promise<string> {
+  if (!input.imageUrl.trim()) {
+    throw new Error('Vui lòng chụp ảnh POD xác nhận giao hàng.');
+  }
+
+  const supabase = createClient();
+  const { data, error } = await supabase.rpc('driver_confirm_delivery', {
+    p_order_id: input.orderId,
+    p_driver_id: input.driverId,
+    p_image_url: input.imageUrl,
+    p_gps_lat: input.gpsLat ?? null,
+    p_gps_lng: input.gpsLng ?? null,
+    p_gps_accuracy_m:
+      input.gpsAccuracyM !== undefined && input.gpsAccuracyM !== null
+        ? Math.round(input.gpsAccuracyM)
+        : null,
+    p_location_text: input.locationText ?? null,
+    p_cod_collected_amount: Math.max(0, Number(input.codCollectedAmount ?? 0)),
+    p_cod_payment_method: input.codPaymentMethod ?? 'none',
+    p_has_breakage: Boolean(input.hasBreakage),
+    p_breakage_note: input.breakageNote ?? null,
+    p_breakage_image_url: input.breakageImageUrl ?? null,
+    p_captured_at: input.capturedAt ?? new Date().toISOString(),
+  });
+
+  throwIfError(error, 'Không thể xác nhận hoàn thành giao hàng POD');
+  return String(data);
+}
+
+/**
+ * Gửi phiếu yêu cầu xuất bù bể vỡ hoặc hoàn hàng 80% để Trưởng chi nhánh duyệt.
+ */
+export async function createAdjustmentRequest(
+  input: CreateAdjustmentRequestInput
+): Promise<AdjustmentRequest> {
+  if (!Number.isFinite(input.qtyBoxes) || input.qtyBoxes <= 0) {
+    throw new Error('Số lượng thùng điều chỉnh phải lớn hơn 0.');
+  }
+
+  const supabase = createClient();
+  const { data, error } = await supabase
+    .from('adjustment_requests')
+    .insert({
+      branch_id: input.branchId,
+      order_id: input.orderId,
+      product_id: input.productId,
+      lot_id: input.lotId,
+      request_type: input.requestType,
+      qty_boxes: Math.trunc(input.qtyBoxes),
+      unit_price: Math.max(0, Number(input.unitPrice ?? 0)),
+      note: input.note?.trim() || null,
+      status: 'pending',
+      requested_by: input.requestedBy,
+    })
+    .select('*')
+    .single();
+
+  throwIfError(error, 'Không thể gửi phiếu yêu cầu điều chỉnh');
+  return mapAdjustmentRequestRow(data as Record<string, unknown>);
+}
+
+/**
+ * Trưởng chi nhánh duyệt hoặc từ chối phiếu yêu cầu Bể vỡ / Hoàn hàng 80%.
+ */
+export async function approveAdjustmentRequestRpc(
+  requestId: string,
+  managerId: string,
+  approved: boolean
+): Promise<void> {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('approve_adjustment_request', {
+    p_request_id: requestId,
+    p_manager_id: managerId,
+    p_approved: approved,
+  });
+
+  throwIfError(error, approved ? 'Không thể duyệt phiếu yêu cầu' : 'Không thể từ chối phiếu yêu cầu');
+}
+
+/**
+ * Ghi nhận thu công nợ khách hàng (NVKD thu đơn mình / Trưởng CN thu mọi đơn).
+ */
+export async function collectCustomerDebtRpc(input: CollectCustomerDebtInput): Promise<void> {
+  if (!Number.isFinite(input.amount) || input.amount <= 0) {
+    throw new Error('Số tiền thu nợ phải lớn hơn 0.');
+  }
+
+  const supabase = createClient();
+  const { error } = await supabase.rpc('collect_customer_debt', {
+    p_branch_id: input.branchId,
+    p_order_id: input.orderId ?? null,
+    p_customer_id: input.customerId ?? null,
+    p_amount: input.amount,
+    p_payment_method: input.paymentMethod,
+    p_actor_id: input.actorId,
+    p_note: input.note?.trim() || null,
+  });
+
+  throwIfError(error, 'Không thể ghi nhận thu công nợ khách hàng');
+}
+
+/**
+ * Trưởng chi nhánh ghi nhận chi phí vận hành ngoài đơn (dầu xe, bốc xếp, điện nước, hoa hồng).
+ */
+export async function recordOperatingExpenseRpc(
+  input: RecordOperatingExpenseInput
+): Promise<string> {
+  if (!Number.isFinite(input.amount) || input.amount <= 0) {
+    throw new Error('Số tiền chi phí phải lớn hơn 0.');
+  }
+  if (!input.description.trim()) {
+    throw new Error('Vui lòng nhập nội dung chi phí.');
+  }
+
+  const supabase = createClient();
+  const { data, error } = await supabase.rpc('record_operating_expense', {
+    p_branch_id: input.branchId,
+    p_expense_type: input.expenseType,
+    p_amount: input.amount,
+    p_description: input.description.trim(),
+    p_actor_id: input.actorId,
+    p_payment_method: input.paymentMethod ?? 'cash',
+    p_expense_date: input.expenseDate ?? new Date().toISOString().slice(0, 10),
+    p_order_id: input.orderId ?? null,
+  });
+
+  throwIfError(error, 'Không thể lưu chi phí vận hành');
+  return String(data);
+}
+
+/**
+ * Trưởng chi nhánh cập nhật vai trò, chi nhánh, KPI, xe giao hàng hoặc trạng thái khóa nhân sự.
+ */
+export async function updateStaffProfile(
+  staffId: string,
+  patch: StaffProfilePatch
+): Promise<UserProfile> {
+  const payload: Record<string, unknown> = {
+    updated_at: new Date().toISOString(),
+  };
+
+  if (patch.branch_id !== undefined) payload.branch_id = patch.branch_id;
+  if (patch.role !== undefined) payload.role = patch.role;
+  if (patch.full_name !== undefined) payload.full_name = patch.full_name.trim();
+  if (patch.phone !== undefined) payload.phone = patch.phone ? patch.phone.trim() : null;
+  if (patch.monthly_sales_target !== undefined) {
+    payload.monthly_sales_target = Math.max(0, Number(patch.monthly_sales_target));
+  }
+  if (patch.vehicle_plate !== undefined) {
+    payload.vehicle_plate = patch.vehicle_plate ? patch.vehicle_plate.trim() : null;
+  }
+  if (patch.vehicle_capacity_kg !== undefined) {
+    payload.vehicle_capacity_kg =
+      patch.vehicle_capacity_kg !== null ? Math.max(0, Number(patch.vehicle_capacity_kg)) : null;
+  }
+  if (patch.is_active !== undefined) payload.is_active = patch.is_active;
+
+  const supabase = createClient();
+  const { data, error } = await supabase
+    .from('user_profiles')
+    .update(payload)
+    .eq('id', staffId)
+    .select('*')
+    .single();
+
+  throwIfError(error, 'Không thể cập nhật hồ sơ nhân sự');
+  return mapUserProfileRow(data as Record<string, unknown>);
+}
+
+/**
+ * Trưởng chi nhánh import hàng loạt danh mục gạch (tách riêng cost_price sang bảng product_costs).
+ */
+export async function bulkUpsertProducts(rows: BulkProductUpsertInput[]): Promise<TileProduct[]> {
+  if (!rows || rows.length === 0) {
+    throw new Error('Danh sách sản phẩm cần nhập đang trống.');
+  }
+
+  // Khử trùng SKU trong cùng batch để tránh lỗi Postgres ON CONFLICT DO UPDATE hai lần
+  const dedupedBySku = new Map<string, BulkProductUpsertInput>();
+  for (const row of rows) {
+    const normalizedSku = row.sku.trim().toUpperCase();
+    if (!normalizedSku) continue;
+    dedupedBySku.set(normalizedSku, { ...row, sku: normalizedSku });
+  }
+
+  const uniqueRows = Array.from(dedupedBySku.values());
+  if (uniqueRows.length === 0) {
+    throw new Error('Không có mã SKU hợp lệ để nhập.');
+  }
+
+  const supabase = createClient();
+  const productPayloads = uniqueRows.map((row) => ({
+    sku: row.sku,
+    name: row.name.trim(),
+    size_label: row.size_label.trim(),
+    material: row.material?.trim() || 'Porcelain',
+    surface: row.surface?.trim() || 'Bóng kiếng',
+    sqm_per_box: Number(row.sqm_per_box),
+    pieces_per_box: Math.trunc(Number(row.pieces_per_box)),
+    weight_kg_per_box: Number(row.weight_kg_per_box),
+    retail_price: Number(row.retail_price),
+    contractor_price: Number(row.contractor_price),
+    image_url: row.image_url?.trim() || null,
+    external_ref_id: row.external_ref_id?.trim() || null,
+    is_active: row.is_active !== undefined ? row.is_active : true,
+  }));
+
+  const { data: upsertedProducts, error: productsError } = await supabase
+    .from('products')
+    .upsert(productPayloads, { onConflict: 'sku' })
+    .select('*');
+
+  throwIfError(productsError, 'Không thể nhập danh mục sản phẩm');
+
+  const productRecords = (upsertedProducts || []) as Record<string, unknown>[];
+  const skuToProductId = new Map<string, string>(
+    productRecords.map((p) => [String(p.sku).toUpperCase(), String(p.id)])
+  );
+
+  const explicitCostRows: Array<{ product_id: string; cost_price: number; updated_at: string }> = [];
+  const implicitProductIds: string[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const row of uniqueRows) {
+    const productId = skuToProductId.get(row.sku);
+    if (!productId) continue;
+
+    if (row.cost_price !== undefined && row.cost_price !== null && !Number.isNaN(Number(row.cost_price))) {
+      explicitCostRows.push({
+        product_id: productId,
+        cost_price: Math.max(0, Number(row.cost_price)),
+        updated_at: nowIso,
+      });
+    } else {
+      implicitProductIds.push(productId);
+    }
+  }
+
+  if (explicitCostRows.length > 0) {
+    const { error: costError } = await supabase
+      .from('product_costs')
+      .upsert(explicitCostRows, { onConflict: 'product_id' });
+    throwIfError(costError, 'Không thể cập nhật bảng giá vốn sản phẩm');
+  }
+
+  const costLookup = new Map<string, number>(
+    explicitCostRows.map((c) => [c.product_id, c.cost_price])
+  );
+
+  if (implicitProductIds.length > 0) {
+    const { data: existingCosts, error: existingCostError } = await supabase
+      .from('product_costs')
+      .select('product_id, cost_price')
+      .in('product_id', implicitProductIds);
+    throwIfError(existingCostError, 'Không thể kiểm tra giá vốn hiện có');
+
+    const existingSet = new Set<string>();
+    for (const c of (existingCosts || []) as Array<{ product_id: string; cost_price: number | string }>) {
+      const pid = String(c.product_id);
+      existingSet.add(pid);
+      costLookup.set(pid, Number(c.cost_price ?? 0));
+    }
+
+    const defaultCostRows = implicitProductIds
+      .filter((id) => !existingSet.has(id))
+      .map((id) => ({
+        product_id: id,
+        cost_price: 0,
+        updated_at: nowIso,
+      }));
+
+    if (defaultCostRows.length > 0) {
+      const { error: defaultCostError } = await supabase
+        .from('product_costs')
+        .upsert(defaultCostRows, { onConflict: 'product_id' });
+      throwIfError(defaultCostError, 'Không thể khởi tạo giá vốn mặc định cho sản phẩm mới');
+      for (const d of defaultCostRows) {
+        costLookup.set(d.product_id, 0);
+      }
+    }
+  }
+
+  return productRecords.map((p) => {
+    const id = String(p.id);
+    return mapProductRow(p, costLookup.get(id));
+  });
+}
+
+/**
+ * Nhập hàng loạt khách hàng / nhà thầu theo khóa duy nhất (branch_id, phone).
+ * Không gửi debt_balance để không làm mất dư nợ hiện tại hoặc vi phạm trigger bảo vệ công nợ.
+ */
+export async function bulkUpsertCustomers(
+  branchId: string,
+  rows: BulkCustomerUpsertInput[]
+): Promise<Customer[]> {
+  if (!rows || rows.length === 0) {
+    throw new Error('Danh sách khách hàng cần nhập đang trống.');
+  }
+
+  const dedupedByPhone = new Map<string, BulkCustomerUpsertInput>();
+  for (const row of rows) {
+    const normalizedPhone = row.phone.replace(/\s+/g, '').trim();
+    if (!normalizedPhone) continue;
+    dedupedByPhone.set(normalizedPhone, { ...row, phone: normalizedPhone });
+  }
+
+  const uniqueRows = Array.from(dedupedByPhone.values());
+  if (uniqueRows.length === 0) {
+    throw new Error('Không có số điện thoại khách hàng hợp lệ để nhập.');
+  }
+
+  const payload = uniqueRows.map((row) => {
+    const record: Record<string, unknown> = {
+      branch_id: branchId,
+      name: row.name.trim(),
+      phone: row.phone,
+      address: row.address?.trim() || null,
+      customer_type: row.customer_type || 'homeowner',
+    };
+    if (row.assigned_sales_id !== undefined) {
+      record.assigned_sales_id = row.assigned_sales_id;
+    }
+    if (row.external_ref_id !== undefined) {
+      record.external_ref_id = row.external_ref_id;
+    }
+    return record;
+  });
+
+  const supabase = createClient();
+  const { data, error } = await supabase
+    .from('customers')
+    .upsert(payload, { onConflict: 'branch_id,phone' })
+    .select('*');
+
+  throwIfError(error, 'Không thể nhập danh sách khách hàng');
+  return ((data || []) as Record<string, unknown>[]).map(mapCustomerRow);
+}
+
+/**
+ * Nhập hàng loạt tồn kho theo lô (add: cộng thêm nhập kho; overwrite: ghi đè kiểm kê).
+ */
+export async function bulkImportTileLotsRpc(
+  branchId: string,
+  mode: 'add' | 'overwrite',
+  rows: BulkImportTileLotRowInput[],
+  actorId: string,
+  note?: string | null
+): Promise<number> {
+  if (!rows || rows.length === 0) {
+    throw new Error('Danh sách lô gạch cần nhập đang trống.');
+  }
+
+  const supabase = createClient();
+  const { data, error } = await supabase.rpc('bulk_import_tile_lots', {
+    p_branch_id: branchId,
+    p_mode: mode,
+    p_rows: rows.map((row) => ({
+      product_id: row.product_id ?? null,
+      sku: row.sku?.trim().toUpperCase() ?? null,
+      lot_code: row.lot_code.trim().toUpperCase(),
+      shade_tone: row.shade_tone?.trim() || null,
+      qty: Math.trunc(Number(row.qty)),
+    })),
+    p_actor_id: actorId,
+    p_note: note?.trim() || null,
+  });
+
+  throwIfError(error, 'Không thể nhập tồn kho lô gạch');
+  return Number(data ?? 0);
+}
+
+async function uploadImageToBucket(
+  bucket: 'pod-images' | 'breakage-images',
+  orderId: string,
+  file: Blob | File,
+  branchId?: string
+): Promise<string> {
+  if (!file || file.size <= 0) {
+    throw new Error('Tệp ảnh tải lên không hợp lệ hoặc bị rỗng.');
+  }
+
+  const mime = file.type || 'image/jpeg';
+  const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+  const safeBranch = (branchId || 'branch').replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeOrder = orderId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const uniqueSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const storagePath = `${safeBranch}/${safeOrder}/${uniqueSuffix}.${ext}`;
+
+  const supabase = createClient();
+  const { error: uploadError } = await supabase.storage
+    .from(bucket)
+    .upload(storagePath, file, {
+      contentType: mime,
+      upsert: false,
+    });
+
+  throwIfError(uploadError, 'Không thể tải ảnh lên Supabase Storage');
+
+  const { data: publicData } = supabase.storage.from(bucket).getPublicUrl(storagePath);
+  if (!publicData?.publicUrl) {
+    throw new Error('Không lấy được đường dẫn ảnh công khai sau khi tải lên.');
+  }
+
+  return publicData.publicUrl;
+}
+
+/**
+ * Tải ảnh POD đã đóng dấu GPS/ngày giờ/tên tài xế lên bucket pod-images.
+ */
+export async function uploadPodImage(
+  orderId: string,
+  file: Blob | File,
+  branchId?: string
+): Promise<string> {
+  return uploadImageToBucket('pod-images', orderId, file, branchId);
+}
+
+/**
+ * Tải ảnh gạch bể vỡ lên bucket breakage-images.
+ */
+export async function uploadBreakageImage(
+  orderId: string,
+  file: Blob | File,
+  branchId?: string
+): Promise<string> {
+  return uploadImageToBucket('breakage-images', orderId, file, branchId);
+}
