@@ -1,18 +1,24 @@
 -- ============================================================================
 -- HỆ THỐNG VẬN HÀNH CHI NHÁNH BÁN GẠCH ỐP TƯỜNG (ENTERPRISE-READY SCHEMA)
 -- Chuẩn bị sẵn sàng đấu nối Hệ thống Tổng (UUID, branch_id, external_ref_id)
+-- Thiết kế idempotent: có thể chạy lại an toàn trong Supabase SQL Editor
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
+-- ============================================================================
 -- 1. ENUMS
+-- ============================================================================
 DO $$ BEGIN
   CREATE TYPE user_role AS ENUM ('branch_manager', 'sales', 'warehouse', 'driver', 'pending');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 DO $$ BEGIN
-  CREATE TYPE order_status AS ENUM ('draft_ai', 'pending_warehouse', 'dispatched', 'delivered', 'cancelled');
+  CREATE TYPE order_status AS ENUM ('draft_ai', 'pending_warehouse', 'dispatched', 'in_transit', 'delivered', 'cancelled');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+-- Đảm bảo enum order_status trên DB cũ được bổ sung 'in_transit' (phải chạy top-level, ngoài DO $$)
+ALTER TYPE order_status ADD VALUE IF NOT EXISTS 'in_transit' AFTER 'dispatched';
 
 DO $$ BEGIN
   CREATE TYPE customer_type AS ENUM ('homeowner', 'contractor', 'designer', 'project');
@@ -22,7 +28,9 @@ DO $$ BEGIN
   CREATE TYPE sync_status_type AS ENUM ('pending', 'synced', 'failed');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
+-- ============================================================================
 -- 2. CHI NHÁNH (Branches)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS branches (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   code TEXT UNIQUE NOT NULL,
@@ -35,19 +43,28 @@ CREATE TABLE IF NOT EXISTS branches (
   created_at TIMESTAMPTZ DEFAULT now()
 );
 
+-- ============================================================================
 -- 3. HỒ SƠ NHÂN SỰ & PHÂN QUYỀN (User Profiles linked to Supabase OAuth)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS user_profiles (
   id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
   branch_id UUID REFERENCES branches(id),
   full_name TEXT NOT NULL,
   email TEXT UNIQUE NOT NULL,
   avatar_url TEXT,
+  phone TEXT,
   role user_role NOT NULL DEFAULT 'pending',
   monthly_sales_target NUMERIC(15, 2) DEFAULT 0,
+  vehicle_plate TEXT,
+  vehicle_capacity_kg NUMERIC(10, 2) DEFAULT 1500,
   is_active BOOLEAN DEFAULT true,
   created_at TIMESTAMPTZ DEFAULT now(),
   updated_at TIMESTAMPTZ DEFAULT now()
 );
+
+ALTER TABLE public.user_profiles ADD COLUMN IF NOT EXISTS phone TEXT;
+ALTER TABLE public.user_profiles ADD COLUMN IF NOT EXISTS vehicle_plate TEXT;
+ALTER TABLE public.user_profiles ADD COLUMN IF NOT EXISTS vehicle_capacity_kg NUMERIC(10, 2) DEFAULT 1500;
 
 -- Trigger tự động tạo profile khi nhân viên đăng nhập OAuth lần đầu
 CREATE OR REPLACE FUNCTION public.handle_new_user()
@@ -64,14 +81,16 @@ BEGIN
   ON CONFLICT (id) DO NOTHING;
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users
   FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
 
--- 4. DANH MỤC GẠCH (Master Data dùng chung toàn doanh nghiệp)
+-- ============================================================================
+-- 4. DANH MỤC GẠCH & BẢNG GIÁ VỐN BẢO MẬT (Master Data & Product Costs)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS products (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   sku TEXT UNIQUE NOT NULL,
@@ -84,14 +103,43 @@ CREATE TABLE IF NOT EXISTS products (
   weight_kg_per_box NUMERIC(8, 2) NOT NULL DEFAULT 28.5,
   retail_price NUMERIC(15, 2) NOT NULL,
   contractor_price NUMERIC(15, 2) NOT NULL,
-  cost_price NUMERIC(15, 2) NOT NULL, -- Bảo mật: chỉ Trưởng chi nhánh được xem
   image_url TEXT,
   external_ref_id TEXT,
   is_active BOOLEAN DEFAULT true,
   created_at TIMESTAMPTZ DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS product_costs (
+  product_id UUID PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+  cost_price NUMERIC(15, 2) NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- Di chuyển dữ liệu products.cost_price (nếu có từ schema cũ) sang product_costs rồi xóa cột ở products
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'products'
+      AND column_name = 'cost_price'
+  ) THEN
+    EXECUTE '
+      INSERT INTO public.product_costs (product_id, cost_price, updated_at)
+      SELECT id, COALESCE(cost_price, 0), now()
+      FROM public.products
+      ON CONFLICT (product_id) DO UPDATE
+        SET cost_price = EXCLUDED.cost_price,
+            updated_at = now()
+    ';
+    EXECUTE 'ALTER TABLE public.products DROP COLUMN IF EXISTS cost_price';
+  END IF;
+END $$;
+
+-- ============================================================================
 -- 5. TỒN KHO THEO LÔ MÀU (Lot / Shade Tracking)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS tile_lots (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   branch_id UUID NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
@@ -104,7 +152,9 @@ CREATE TABLE IF NOT EXISTS tile_lots (
   UNIQUE (branch_id, product_id, lot_code)
 );
 
+-- ============================================================================
 -- 6. KHÁCH HÀNG / THẦU THỢ (Shared Enterprise CRM Ready)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS customers (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   branch_id UUID NOT NULL REFERENCES branches(id),
@@ -112,12 +162,34 @@ CREATE TABLE IF NOT EXISTS customers (
   phone TEXT NOT NULL,
   address TEXT,
   customer_type customer_type NOT NULL DEFAULT 'homeowner',
-  debt_balance NUMERIC(15, 2) DEFAULT 0,
+  assigned_sales_id UUID REFERENCES user_profiles(id),
+  debt_balance NUMERIC(15, 2) NOT NULL DEFAULT 0,
   external_ref_id TEXT,
-  created_at TIMESTAMPTZ DEFAULT now()
+  created_at TIMESTAMPTZ DEFAULT now(),
+  UNIQUE (branch_id, phone)
 );
 
--- 7. ĐƠN HÀNG (Orders - hỗ trợ AI Zalo & Chỉnh sửa)
+ALTER TABLE public.customers ADD COLUMN IF NOT EXISTS assigned_sales_id UUID REFERENCES user_profiles(id);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_class t ON c.conrelid = t.oid
+    JOIN pg_namespace n ON t.relnamespace = n.oid
+    WHERE n.nspname = 'public'
+      AND t.relname = 'customers'
+      AND c.contype = 'u'
+      AND pg_get_constraintdef(c.oid) LIKE '%(branch_id, phone)%'
+  ) THEN
+    ALTER TABLE public.customers ADD CONSTRAINT customers_branch_id_phone_key UNIQUE (branch_id, phone);
+  END IF;
+END $$;
+
+-- ============================================================================
+-- 7. ĐƠN HÀNG (Orders - hỗ trợ AI Zalo, Phân công tài xế & Thu hộ COD)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS orders (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   branch_id UUID NOT NULL REFERENCES branches(id),
@@ -138,9 +210,14 @@ CREATE TABLE IF NOT EXISTS orders (
   notes TEXT,
   external_ref_id TEXT,
   sync_status sync_status_type DEFAULT 'pending',
+  assigned_at TIMESTAMPTZ,
+  picked_up_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ DEFAULT now(),
   updated_at TIMESTAMPTZ DEFAULT now()
 );
+
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMPTZ;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS picked_up_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS order_items (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -154,33 +231,56 @@ CREATE TABLE IF NOT EXISTS order_items (
   created_at TIMESTAMPTZ DEFAULT now()
 );
 
+-- ============================================================================
 -- 8. LỊCH SỬ XUẤT / NHẬP KHO
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS inventory_transactions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   branch_id UUID NOT NULL REFERENCES branches(id),
   order_id UUID REFERENCES orders(id),
   product_id UUID NOT NULL REFERENCES products(id),
   lot_id UUID NOT NULL REFERENCES tile_lots(id),
-  tx_type TEXT NOT NULL, -- 'export_sale' | 'import_purchase' | 'import_transfer' | 'export_transfer' | 'breakage_out' | 'return_in'
+  tx_type TEXT NOT NULL, -- 'export_sale' | 'import_purchase' | 'import_transfer' | 'export_transfer' | 'breakage_out' | 'return_in' | 'stocktake_adjust'
   qty_boxes INTEGER NOT NULL,
   performed_by UUID REFERENCES user_profiles(id),
   note TEXT,
   created_at TIMESTAMPTZ DEFAULT now()
 );
 
--- 9. BÁO CÁO GIAO HÀNG BẰNG HÌNH ẢNH (Driver POD)
+-- ============================================================================
+-- 9. BÁO CÁO GIAO HÀNG BẰNG HÌNH ẢNH (Driver POD + GPS + COD)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS delivery_pods (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
   driver_id UUID REFERENCES user_profiles(id),
+  driver_name_snapshot TEXT NOT NULL DEFAULT '',
   image_url TEXT NOT NULL,
+  gps_lat NUMERIC(10, 7),
+  gps_lng NUMERIC(10, 7),
+  gps_accuracy_m INTEGER,
+  location_text TEXT,
+  cod_collected_amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
+  cod_payment_method TEXT NOT NULL DEFAULT 'none' CHECK (cod_payment_method IN ('none', 'cash', 'bank_transfer', 'card')),
   has_breakage BOOLEAN DEFAULT false,
   breakage_note TEXT,
   breakage_image_url TEXT,
+  captured_at TIMESTAMPTZ DEFAULT now(),
   delivered_at TIMESTAMPTZ DEFAULT now()
 );
 
+ALTER TABLE public.delivery_pods ADD COLUMN IF NOT EXISTS driver_name_snapshot TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.delivery_pods ADD COLUMN IF NOT EXISTS gps_lat NUMERIC(10, 7);
+ALTER TABLE public.delivery_pods ADD COLUMN IF NOT EXISTS gps_lng NUMERIC(10, 7);
+ALTER TABLE public.delivery_pods ADD COLUMN IF NOT EXISTS gps_accuracy_m INTEGER;
+ALTER TABLE public.delivery_pods ADD COLUMN IF NOT EXISTS location_text TEXT;
+ALTER TABLE public.delivery_pods ADD COLUMN IF NOT EXISTS cod_collected_amount NUMERIC(15, 2) NOT NULL DEFAULT 0;
+ALTER TABLE public.delivery_pods ADD COLUMN IF NOT EXISTS cod_payment_method TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE public.delivery_pods ADD COLUMN IF NOT EXISTS captured_at TIMESTAMPTZ DEFAULT now();
+
+-- ============================================================================
 -- 10. CHI PHÍ VẬN HÀNH CHI NHÁNH (Bao gồm Chi phí Bể vỡ)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS branch_expenses (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   branch_id UUID NOT NULL REFERENCES branches(id),
@@ -194,7 +294,9 @@ CREATE TABLE IF NOT EXISTS branch_expenses (
   created_at TIMESTAMPTZ DEFAULT now()
 );
 
+-- ============================================================================
 -- 11. HOÀN HÀNG 80% & GHI NHẬN LỢI NHUẬN 20%
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS return_records (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   branch_id UUID NOT NULL REFERENCES branches(id),
@@ -210,7 +312,29 @@ CREATE TABLE IF NOT EXISTS return_records (
   created_at TIMESTAMPTZ DEFAULT now()
 );
 
--- 12. DÒNG TIỀN CHI NHÁNH (Cashflow Ledger)
+-- ============================================================================
+-- 12. PHIẾU YÊU CẦU ĐIỀU CHỈNH (Bể vỡ / Hoàn hàng 80% chờ Trưởng CN duyệt)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS adjustment_requests (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  branch_id UUID NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  product_id UUID NOT NULL REFERENCES products(id),
+  lot_id UUID NOT NULL REFERENCES tile_lots(id),
+  request_type TEXT NOT NULL CHECK (request_type IN ('breakage_replace', 'return_80')),
+  qty_boxes INTEGER NOT NULL CHECK (qty_boxes > 0),
+  unit_price NUMERIC(15, 2) NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
+  note TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+  requested_by UUID REFERENCES user_profiles(id),
+  reviewed_by UUID REFERENCES user_profiles(id),
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- ============================================================================
+-- 13. DÒNG TIỀN CHI NHÁNH (Cashflow Ledger)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS cashflow_transactions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   branch_id UUID NOT NULL REFERENCES branches(id),
@@ -219,13 +343,20 @@ CREATE TABLE IF NOT EXISTS cashflow_transactions (
   payment_method TEXT NOT NULL DEFAULT 'bank_transfer', -- 'cash' | 'bank_transfer' | 'card'
   amount NUMERIC(15, 2) NOT NULL CHECK (amount >= 0),
   order_id UUID REFERENCES orders(id),
+  customer_id UUID REFERENCES customers(id),
+  collected_by UUID REFERENCES user_profiles(id),
   note TEXT,
   tx_date DATE NOT NULL DEFAULT CURRENT_DATE,
   created_by UUID REFERENCES user_profiles(id),
   created_at TIMESTAMPTZ DEFAULT now()
 );
 
--- 13. NHẬT KÝ CHỈNH SỬA (Audit Logs)
+ALTER TABLE public.cashflow_transactions ADD COLUMN IF NOT EXISTS customer_id UUID REFERENCES customers(id);
+ALTER TABLE public.cashflow_transactions ADD COLUMN IF NOT EXISTS collected_by UUID REFERENCES user_profiles(id);
+
+-- ============================================================================
+-- 14. NHẬT KÝ CHỈNH SỬA (Audit Logs)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS audit_logs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   branch_id UUID REFERENCES branches(id),
@@ -240,47 +371,946 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 -- ============================================================================
--- STORED PROCEDURES (ATOMIC TRANSACTIONS) - CHỐNG LỆCH KHO & TÀI CHÍNH
+-- 15. CHỈ MỤC TỐI ƯU TRUY VẤN CHI NHÁNH
+-- ============================================================================
+CREATE INDEX IF NOT EXISTS idx_user_profiles_branch_role ON public.user_profiles(branch_id, role, is_active);
+CREATE INDEX IF NOT EXISTS idx_tile_lots_branch_product ON public.tile_lots(branch_id, product_id);
+CREATE INDEX IF NOT EXISTS idx_customers_branch_sales ON public.customers(branch_id, assigned_sales_id);
+CREATE INDEX IF NOT EXISTS idx_orders_branch_status ON public.orders(branch_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_driver_status ON public.orders(driver_id, status);
+CREATE INDEX IF NOT EXISTS idx_orders_sales_id ON public.orders(sales_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON public.order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_inventory_tx_branch_created ON public.inventory_transactions(branch_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_delivery_pods_order_id ON public.delivery_pods(order_id);
+CREATE INDEX IF NOT EXISTS idx_adjustment_requests_branch_status ON public.adjustment_requests(branch_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_branch_expenses_branch_date ON public.branch_expenses(branch_id, expense_date DESC);
+CREATE INDEX IF NOT EXISTS idx_cashflow_branch_date ON public.cashflow_transactions(branch_id, tx_date DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_branch_created ON public.audit_logs(branch_id, created_at DESC);
+
+-- ============================================================================
+-- 16. HELPER FUNCTIONS CHO RLS
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.current_user_role()
+RETURNS user_role AS $$
+  SELECT CASE WHEN is_active THEN role ELSE 'pending'::user_role END
+  FROM public.user_profiles
+  WHERE id = auth.uid();
+$$ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public;
+
+CREATE OR REPLACE FUNCTION public.current_user_branch_id()
+RETURNS UUID AS $$
+  SELECT branch_id
+  FROM public.user_profiles
+  WHERE id = auth.uid() AND is_active = true;
+$$ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public;
+
+-- ============================================================================
+-- 17. STORED PROCEDURES (ATOMIC TRANSACTIONS) - CHỐNG LỆCH KHO & TÀI CHÍNH
 -- ============================================================================
 
--- A. Thủ kho xác nhận xuất kho -> Tự động trừ kho & cập nhật trạng thái đơn
-CREATE OR REPLACE FUNCTION public.confirm_warehouse_export(p_order_id UUID, p_actor_id UUID)
+-- A. Tạo đơn hàng mới + giữ tồn kho (qty_reserved) + ghi nhận cọc + tự liên kết khách hàng
+CREATE OR REPLACE FUNCTION public.create_branch_order(
+  p_branch_id UUID,
+  p_sales_id UUID,
+  p_customer_id UUID DEFAULT NULL,
+  p_customer_name TEXT DEFAULT '',
+  p_customer_phone TEXT DEFAULT NULL,
+  p_delivery_address TEXT DEFAULT NULL,
+  p_source TEXT DEFAULT 'manual',
+  p_zalo_raw_message TEXT DEFAULT NULL,
+  p_deposit_amount NUMERIC DEFAULT 0,
+  p_deposit_payment_method TEXT DEFAULT 'bank_transfer',
+  p_notes TEXT DEFAULT NULL,
+  p_items JSONB DEFAULT '[]'::JSONB,
+  p_actor_id UUID DEFAULT NULL
+)
+RETURNS JSONB AS $$
+DECLARE
+  v_actor_id UUID;
+  v_actor RECORD;
+  v_sales_profile RECORD;
+  v_customer RECORD;
+  v_customer_id UUID;
+  v_customer_type customer_type := 'homeowner';
+  v_customer_name TEXT;
+  v_customer_phone TEXT;
+  v_delivery_address TEXT;
+  v_item JSONB;
+  v_product RECORD;
+  v_lot RECORD;
+  v_product_id UUID;
+  v_lot_id UUID;
+  v_qty_boxes INTEGER;
+  v_unit_price NUMERIC(15, 2);
+  v_line_total NUMERIC(15, 2);
+  v_item_type TEXT;
+  v_total_amount NUMERIC(15, 2) := 0;
+  v_total_weight_kg NUMERIC(10, 2) := 0;
+  v_deposit NUMERIC(15, 2) := 0;
+  v_deposit_method TEXT;
+  v_order_id UUID;
+  v_order_code TEXT;
+BEGIN
+  v_actor_id := COALESCE(p_actor_id, auth.uid(), p_sales_id);
+  IF auth.uid() IS NOT NULL AND v_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người tạo đơn';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = v_actor_id AND is_active = true;
+
+  IF NOT FOUND OR v_actor.role NOT IN ('sales', 'branch_manager') THEN
+    RAISE EXCEPTION 'Bạn không có quyền tạo đơn hàng';
+  END IF;
+
+  IF v_actor.branch_id IS DISTINCT FROM p_branch_id THEN
+    RAISE EXCEPTION 'Không đúng chi nhánh đang công tác';
+  END IF;
+
+  IF v_actor.role = 'sales' AND p_sales_id IS NOT NULL AND p_sales_id IS DISTINCT FROM v_actor_id THEN
+    RAISE EXCEPTION 'NVKD chỉ được tạo đơn hàng cho chính mình';
+  END IF;
+
+  SELECT * INTO v_sales_profile
+  FROM public.user_profiles
+  WHERE id = COALESCE(p_sales_id, v_actor_id)
+    AND branch_id = p_branch_id
+    AND is_active = true
+    AND role IN ('sales', 'branch_manager');
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Nhân viên kinh doanh phụ trách không hợp lệ';
+  END IF;
+
+  IF p_items IS NULL OR jsonb_typeof(p_items) <> 'array' OR jsonb_array_length(p_items) = 0 THEN
+    RAISE EXCEPTION 'Đơn hàng phải có ít nhất 1 dòng gạch';
+  END IF;
+
+  v_customer_phone := NULLIF(TRIM(COALESCE(p_customer_phone, '')), '');
+  v_customer_name := NULLIF(TRIM(COALESCE(p_customer_name, '')), '');
+  v_delivery_address := NULLIF(TRIM(COALESCE(p_delivery_address, '')), '');
+
+  IF p_customer_id IS NOT NULL THEN
+    SELECT * INTO v_customer
+    FROM public.customers
+    WHERE id = p_customer_id AND branch_id = p_branch_id;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Không tìm thấy khách hàng thuộc chi nhánh';
+    END IF;
+
+    v_customer_id := v_customer.id;
+    v_customer_type := v_customer.customer_type;
+    v_customer_name := COALESCE(v_customer_name, v_customer.name);
+    v_customer_phone := COALESCE(v_customer_phone, v_customer.phone);
+    v_delivery_address := COALESCE(v_delivery_address, v_customer.address);
+  ELSIF v_customer_phone IS NOT NULL THEN
+    SELECT * INTO v_customer
+    FROM public.customers
+    WHERE branch_id = p_branch_id AND phone = v_customer_phone;
+
+    IF FOUND THEN
+      v_customer_id := v_customer.id;
+      v_customer_type := v_customer.customer_type;
+      v_customer_name := COALESCE(v_customer_name, v_customer.name);
+      v_delivery_address := COALESCE(v_delivery_address, v_customer.address);
+    ELSIF v_customer_name IS NOT NULL THEN
+      INSERT INTO public.customers (branch_id, name, phone, address, customer_type, assigned_sales_id)
+      VALUES (p_branch_id, v_customer_name, v_customer_phone, v_delivery_address, 'homeowner', v_sales_profile.id)
+      ON CONFLICT (branch_id, phone) DO NOTHING
+      RETURNING id, customer_type INTO v_customer_id, v_customer_type;
+
+      IF v_customer_id IS NULL THEN
+        SELECT id, customer_type INTO v_customer_id, v_customer_type
+        FROM public.customers
+        WHERE branch_id = p_branch_id AND phone = v_customer_phone;
+      END IF;
+    END IF;
+  END IF;
+
+  IF v_customer_name IS NULL THEN
+    RAISE EXCEPTION 'Vui lòng nhập tên khách hàng';
+  END IF;
+
+  v_order_code := 'DH-' || to_char(now(), 'YYMM') || '-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 6));
+
+  INSERT INTO public.orders (
+    branch_id,
+    order_code,
+    customer_id,
+    customer_name,
+    customer_phone,
+    delivery_address,
+    sales_id,
+    status,
+    source,
+    zalo_raw_message,
+    total_amount,
+    deposit_amount,
+    paid_amount,
+    total_weight_kg,
+    notes
+  )
+  VALUES (
+    p_branch_id,
+    v_order_code,
+    v_customer_id,
+    v_customer_name,
+    v_customer_phone,
+    v_delivery_address,
+    v_sales_profile.id,
+    'pending_warehouse',
+    CASE WHEN p_source IN ('manual', 'zalo_ai') THEN p_source ELSE 'manual' END,
+    p_zalo_raw_message,
+    0,
+    0,
+    0,
+    0,
+    p_notes
+  )
+  RETURNING id INTO v_order_id;
+
+  FOR v_item IN
+    SELECT elem
+    FROM jsonb_array_elements(p_items) AS elem
+    ORDER BY (elem->>'lot_id')
+  LOOP
+    v_product_id := (v_item->>'product_id')::UUID;
+    v_lot_id := (v_item->>'lot_id')::UUID;
+    v_qty_boxes := COALESCE((v_item->>'qty_boxes')::INTEGER, 0);
+    v_item_type := COALESCE(NULLIF(v_item->>'item_type', ''), 'normal');
+
+    IF v_product_id IS NULL OR v_lot_id IS NULL OR v_qty_boxes <= 0 THEN
+      RAISE EXCEPTION 'Dòng sản phẩm trong đơn không hợp lệ';
+    END IF;
+
+    IF v_item_type NOT IN ('normal', 'addon', 'breakage_replacement') THEN
+      RAISE EXCEPTION 'Loại dòng đơn hàng không hợp lệ';
+    END IF;
+
+    SELECT * INTO v_product
+    FROM public.products
+    WHERE id = v_product_id AND is_active = true;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Sản phẩm không tồn tại hoặc đã ngưng kinh doanh';
+    END IF;
+
+    SELECT * INTO v_lot
+    FROM public.tile_lots
+    WHERE id = v_lot_id
+      AND branch_id = p_branch_id
+      AND product_id = v_product_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Không tìm thấy lô gạch hợp lệ tại chi nhánh';
+    END IF;
+
+    IF (v_lot.qty_on_hand - v_lot.qty_reserved) < v_qty_boxes THEN
+      RAISE EXCEPTION 'Tồn kho khả dụng lô % chỉ còn % thùng, không đủ giữ % thùng',
+        v_lot.lot_code, GREATEST(0, v_lot.qty_on_hand - v_lot.qty_reserved), v_qty_boxes;
+    END IF;
+
+    v_unit_price := COALESCE(
+      NULLIF((v_item->>'unit_price')::NUMERIC, 0),
+      CASE
+        WHEN v_customer_type IN ('contractor', 'designer', 'project') THEN v_product.contractor_price
+        ELSE v_product.retail_price
+      END
+    );
+
+    IF v_unit_price < 0 THEN
+      RAISE EXCEPTION 'Đơn giá sản phẩm không được âm';
+    END IF;
+
+    v_line_total := ROUND(v_qty_boxes * v_unit_price, 0);
+    v_total_amount := v_total_amount + v_line_total;
+    v_total_weight_kg := v_total_weight_kg + (v_qty_boxes * COALESCE(v_product.weight_kg_per_box, 0));
+
+    UPDATE public.tile_lots
+    SET qty_reserved = qty_reserved + v_qty_boxes
+    WHERE id = v_lot_id;
+
+    INSERT INTO public.order_items (
+      order_id, product_id, lot_id, qty_boxes, unit_price, line_total, item_type
+    )
+    VALUES (
+      v_order_id, v_product_id, v_lot_id, v_qty_boxes, v_unit_price, v_line_total, v_item_type
+    );
+  END LOOP;
+
+  v_deposit := GREATEST(0, COALESCE(p_deposit_amount, 0));
+  IF v_deposit > v_total_amount THEN
+    RAISE EXCEPTION 'Tiền cọc (%) không thể vượt quá tổng tiền đơn hàng (%)', v_deposit, v_total_amount;
+  END IF;
+
+  v_deposit_method := COALESCE(NULLIF(TRIM(COALESCE(p_deposit_payment_method, '')), ''), 'bank_transfer');
+  IF v_deposit_method NOT IN ('cash', 'bank_transfer', 'card') THEN
+    RAISE EXCEPTION 'Phương thức thanh toán tiền cọc không hợp lệ';
+  END IF;
+
+  UPDATE public.orders
+  SET total_amount = v_total_amount,
+      deposit_amount = v_deposit,
+      paid_amount = v_deposit,
+      total_weight_kg = v_total_weight_kg,
+      updated_at = now()
+  WHERE id = v_order_id;
+
+  IF v_deposit > 0 THEN
+    INSERT INTO public.cashflow_transactions (
+      branch_id, direction, category, payment_method, amount, order_id, customer_id, collected_by, note, created_by
+    )
+    VALUES (
+      p_branch_id, 'in', 'order_deposit', v_deposit_method, v_deposit, v_order_id, v_customer_id, v_actor_id,
+      'Khách cọc đơn ' || v_order_code || ' (' || v_customer_name || ')', v_actor_id
+    );
+  END IF;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    p_branch_id,
+    v_actor_id,
+    'CREATE_ORDER',
+    'orders',
+    v_order_id,
+    jsonb_build_object(
+      'order_code', v_order_code,
+      'customer_id', v_customer_id,
+      'total_amount', v_total_amount,
+      'deposit_amount', v_deposit,
+      'total_weight_kg', v_total_weight_kg
+    ),
+    'Tạo đơn hàng và giữ kho theo lô'
+  );
+
+  RETURN jsonb_build_object(
+    'id', v_order_id,
+    'order_id', v_order_id,
+    'order_code', v_order_code,
+    'customer_id', v_customer_id,
+    'total_amount', v_total_amount,
+    'total_weight_kg', v_total_weight_kg
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- B. Thủ kho xác nhận xuất kho & chỉ định tài xế -> Trừ kho, giải phóng reserved, cộng công nợ
+DROP FUNCTION IF EXISTS public.confirm_warehouse_export(UUID, UUID);
+CREATE OR REPLACE FUNCTION public.confirm_warehouse_export(
+  p_order_id UUID,
+  p_actor_id UUID,
+  p_driver_id UUID
+)
 RETURNS VOID AS $$
 DECLARE
+  v_actor RECORD;
+  v_driver RECORD;
   v_order RECORD;
   v_item RECORD;
+  v_lot RECORD;
+  v_unpaid NUMERIC(15, 2) := 0;
 BEGIN
-  SELECT * INTO v_order FROM orders WHERE id = p_order_id FOR UPDATE;
-  IF NOT FOUND THEN RAISE EXCEPTION 'Không tìm thấy đơn hàng'; END IF;
-  IF v_order.status <> 'pending_warehouse' THEN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người xuất kho';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND is_active = true;
+
+  IF NOT FOUND OR v_actor.role NOT IN ('warehouse', 'branch_manager') THEN
+    RAISE EXCEPTION 'Chỉ Thủ kho hoặc Trưởng chi nhánh mới được xác nhận xuất kho';
+  END IF;
+
+  SELECT * INTO v_order
+  FROM public.orders
+  WHERE id = p_order_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy đơn hàng';
+  END IF;
+
+  IF v_order.branch_id IS DISTINCT FROM v_actor.branch_id THEN
+    RAISE EXCEPTION 'Đơn hàng không thuộc chi nhánh của bạn';
+  END IF;
+
+  IF v_order.status::text <> 'pending_warehouse' THEN
     RAISE EXCEPTION 'Đơn hàng không ở trạng thái Chờ xuất kho';
   END IF;
 
-  FOR v_item IN SELECT * FROM order_items WHERE order_id = p_order_id LOOP
+  IF p_driver_id IS NULL THEN
+    RAISE EXCEPTION 'Vui lòng chỉ định tài xế giao hàng';
+  END IF;
+
+  SELECT * INTO v_driver
+  FROM public.user_profiles
+  WHERE id = p_driver_id
+    AND branch_id = v_order.branch_id
+    AND role = 'driver'
+    AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Tài xế được chỉ định không hợp lệ hoặc đã ngưng hoạt động';
+  END IF;
+
+  FOR v_item IN
+    SELECT *
+    FROM public.order_items
+    WHERE order_id = p_order_id
+    ORDER BY lot_id
+  LOOP
     IF v_item.lot_id IS NULL THEN
       RAISE EXCEPTION 'Sản phẩm chưa được chọn Lô màu (Lot)';
     END IF;
 
-    UPDATE tile_lots
-    SET qty_on_hand = qty_on_hand - v_item.qty_boxes
-    WHERE id = v_item.lot_id AND qty_on_hand >= v_item.qty_boxes;
+    SELECT * INTO v_lot
+    FROM public.tile_lots
+    WHERE id = v_item.lot_id
+      AND branch_id = v_order.branch_id
+    FOR UPDATE;
 
-    IF NOT FOUND THEN
+    IF NOT FOUND OR v_lot.qty_on_hand < v_item.qty_boxes THEN
       RAISE EXCEPTION 'Tồn kho lô gạch không đủ để xuất';
     END IF;
 
-    INSERT INTO inventory_transactions (branch_id, order_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note)
-    VALUES (v_order.branch_id, p_order_id, v_item.product_id, v_item.lot_id, 'export_sale', -v_item.qty_boxes, p_actor_id, 'Xuất kho theo đơn ' || v_order.order_code);
+    UPDATE public.tile_lots
+    SET qty_on_hand = qty_on_hand - v_item.qty_boxes,
+        qty_reserved = GREATEST(0, qty_reserved - v_item.qty_boxes)
+    WHERE id = v_item.lot_id;
+
+    INSERT INTO public.inventory_transactions (
+      branch_id, order_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note
+    )
+    VALUES (
+      v_order.branch_id,
+      p_order_id,
+      v_item.product_id,
+      v_item.lot_id,
+      'export_sale',
+      -v_item.qty_boxes,
+      p_actor_id,
+      'Xuất kho đơn ' || v_order.order_code || ' giao tài xế ' || v_driver.full_name
+    );
   END LOOP;
 
-  UPDATE orders SET status = 'dispatched', updated_at = now() WHERE id = p_order_id;
+  UPDATE public.orders
+  SET status = 'dispatched',
+      driver_id = p_driver_id,
+      assigned_at = now(),
+      updated_at = now()
+  WHERE id = p_order_id;
 
-  INSERT INTO audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
-  VALUES (v_order.branch_id, p_actor_id, 'WAREHOUSE_EXPORT', 'orders', p_order_id, jsonb_build_object('status', 'dispatched'), 'Thủ kho xác nhận xuất kho');
+  v_unpaid := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
+  IF v_order.customer_id IS NOT NULL AND v_unpaid > 0 THEN
+    UPDATE public.customers
+    SET debt_balance = COALESCE(debt_balance, 0) + v_unpaid
+    WHERE id = v_order.customer_id;
+  END IF;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    v_order.branch_id,
+    p_actor_id,
+    'WAREHOUSE_EXPORT',
+    'orders',
+    p_order_id,
+    jsonb_build_object('status', 'dispatched', 'driver_id', p_driver_id, 'debt_added', v_unpaid),
+    'Thủ kho xác nhận xuất kho & chỉ định tài xế ' || v_driver.full_name
+  );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
--- B. Ghi nhận bể vỡ -> Trừ kho xuất bù & Tự động trừ vào Chi phí vận hành (theo giá vốn)
+-- C. Tài xế bấm nhận đơn đi giao (dispatched -> in_transit)
+CREATE OR REPLACE FUNCTION public.driver_accept_order(
+  p_order_id UUID,
+  p_driver_id UUID
+)
+RETURNS VOID AS $$
+DECLARE
+  v_driver RECORD;
+  v_order RECORD;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_driver_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính tài xế';
+  END IF;
+
+  SELECT * INTO v_driver
+  FROM public.user_profiles
+  WHERE id = p_driver_id AND role = 'driver' AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Tài khoản tài xế không hợp lệ hoặc đã bị khóa';
+  END IF;
+
+  SELECT * INTO v_order
+  FROM public.orders
+  WHERE id = p_order_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy đơn hàng';
+  END IF;
+
+  IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id OR v_order.driver_id IS DISTINCT FROM p_driver_id THEN
+    RAISE EXCEPTION 'Đơn hàng không được giao cho tài xế này';
+  END IF;
+
+  IF v_order.status::text <> 'dispatched' THEN
+    RAISE EXCEPTION 'Chỉ nhận được đơn hàng đang ở trạng thái Chờ tài xế nhận';
+  END IF;
+
+  UPDATE public.orders
+  SET status = ('in_transit')::text::order_status,
+      picked_up_at = now(),
+      updated_at = now()
+  WHERE id = p_order_id;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    v_order.branch_id,
+    p_driver_id,
+    'DRIVER_ACCEPT_ORDER',
+    'orders',
+    p_order_id,
+    jsonb_build_object('status', 'in_transit', 'picked_up_at', now()),
+    'Tài xế ' || v_driver.full_name || ' đã nhận đơn đi giao'
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- D. Tài xế xác nhận đã giao + Lưu ảnh POD đóng dấu GPS + Thu hộ COD (nếu có)
+CREATE OR REPLACE FUNCTION public.driver_confirm_delivery(
+  p_order_id UUID,
+  p_driver_id UUID,
+  p_image_url TEXT,
+  p_gps_lat NUMERIC DEFAULT NULL,
+  p_gps_lng NUMERIC DEFAULT NULL,
+  p_gps_accuracy_m INTEGER DEFAULT NULL,
+  p_location_text TEXT DEFAULT NULL,
+  p_cod_collected_amount NUMERIC DEFAULT 0,
+  p_cod_payment_method TEXT DEFAULT 'none',
+  p_has_breakage BOOLEAN DEFAULT false,
+  p_breakage_note TEXT DEFAULT NULL,
+  p_breakage_image_url TEXT DEFAULT NULL,
+  p_captured_at TIMESTAMPTZ DEFAULT now()
+)
+RETURNS UUID AS $$
+DECLARE
+  v_driver RECORD;
+  v_order RECORD;
+  v_cod NUMERIC(15, 2);
+  v_remaining NUMERIC(15, 2);
+  v_method TEXT;
+  v_pod_id UUID;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_driver_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính tài xế';
+  END IF;
+
+  SELECT * INTO v_driver
+  FROM public.user_profiles
+  WHERE id = p_driver_id AND role = 'driver' AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Tài khoản tài xế không hợp lệ hoặc đã bị khóa';
+  END IF;
+
+  SELECT * INTO v_order
+  FROM public.orders
+  WHERE id = p_order_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy đơn hàng';
+  END IF;
+
+  IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id OR v_order.driver_id IS DISTINCT FROM p_driver_id THEN
+    RAISE EXCEPTION 'Bạn không phải tài xế phụ trách đơn hàng này';
+  END IF;
+
+  IF v_order.status::text <> 'in_transit' THEN
+    RAISE EXCEPTION 'Đơn hàng phải ở trạng thái Đang giao mới có thể xác nhận POD';
+  END IF;
+
+  IF NULLIF(TRIM(COALESCE(p_image_url, '')), '') IS NULL THEN
+    RAISE EXCEPTION 'Vui lòng chụp ảnh POD xác nhận giao hàng';
+  END IF;
+
+  v_cod := GREATEST(0, COALESCE(p_cod_collected_amount, 0));
+  v_remaining := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
+
+  IF v_cod > v_remaining THEN
+    RAISE EXCEPTION 'Số tiền thu hộ COD (%) vượt quá phần còn lại của đơn (%)', v_cod, v_remaining;
+  END IF;
+
+  IF v_cod > 0 THEN
+    v_method := COALESCE(NULLIF(NULLIF(TRIM(COALESCE(p_cod_payment_method, '')), ''), 'none'), 'cash');
+    IF v_method NOT IN ('cash', 'bank_transfer', 'card') THEN
+      RAISE EXCEPTION 'Phương thức thu hộ COD không hợp lệ';
+    END IF;
+  ELSE
+    v_method := 'none';
+  END IF;
+
+  INSERT INTO public.delivery_pods (
+    order_id,
+    driver_id,
+    driver_name_snapshot,
+    image_url,
+    gps_lat,
+    gps_lng,
+    gps_accuracy_m,
+    location_text,
+    cod_collected_amount,
+    cod_payment_method,
+    has_breakage,
+    breakage_note,
+    breakage_image_url,
+    captured_at,
+    delivered_at
+  )
+  VALUES (
+    p_order_id,
+    p_driver_id,
+    v_driver.full_name,
+    p_image_url,
+    p_gps_lat,
+    p_gps_lng,
+    p_gps_accuracy_m,
+    COALESCE(NULLIF(TRIM(COALESCE(p_location_text, '')), ''), 'Chưa xác định GPS (Thiết bị tắt vị trí)'),
+    v_cod,
+    v_method,
+    COALESCE(p_has_breakage, false),
+    p_breakage_note,
+    p_breakage_image_url,
+    COALESCE(p_captured_at, now()),
+    now()
+  )
+  RETURNING id INTO v_pod_id;
+
+  UPDATE public.orders
+  SET status = 'delivered',
+      paid_amount = COALESCE(paid_amount, 0) + v_cod,
+      updated_at = now()
+  WHERE id = p_order_id;
+
+  IF v_cod > 0 THEN
+    IF v_order.customer_id IS NOT NULL THEN
+      UPDATE public.customers
+      SET debt_balance = GREATEST(0, COALESCE(debt_balance, 0) - v_cod)
+      WHERE id = v_order.customer_id;
+    END IF;
+
+    INSERT INTO public.cashflow_transactions (
+      branch_id, direction, category, payment_method, amount, order_id, customer_id, collected_by, note, created_by
+    )
+    VALUES (
+      v_order.branch_id,
+      'in',
+      'order_payment',
+      v_method,
+      v_cod,
+      p_order_id,
+      v_order.customer_id,
+      p_driver_id,
+      'Tài xế ' || v_driver.full_name || ' thu COD đơn ' || v_order.order_code,
+      p_driver_id
+    );
+  END IF;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    v_order.branch_id,
+    p_driver_id,
+    'DRIVER_CONFIRM_DELIVERY',
+    'orders',
+    p_order_id,
+    jsonb_build_object(
+      'pod_id', v_pod_id,
+      'status', 'delivered',
+      'cod_collected_amount', v_cod,
+      'cod_payment_method', v_method,
+      'has_breakage', COALESCE(p_has_breakage, false)
+    ),
+    'Tài xế xác nhận giao hàng thành công & lưu ảnh POD'
+  );
+
+  RETURN v_pod_id;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- E. Trưởng chi nhánh duyệt Phiếu Bể vỡ hoặc Hoàn hàng 80% (tính giá vốn ở server, trừ nợ khách trước)
+CREATE OR REPLACE FUNCTION public.approve_adjustment_request(
+  p_request_id UUID,
+  p_manager_id UUID,
+  p_approved BOOLEAN
+)
+RETURNS VOID AS $$
+DECLARE
+  v_manager RECORD;
+  v_req RECORD;
+  v_lot RECORD;
+  v_order RECORD;
+  v_customer RECORD;
+  v_cost_price NUMERIC(15, 2) := 0;
+  v_expense_amount NUMERIC(15, 2) := 0;
+  v_unit_price NUMERIC(15, 2) := 0;
+  v_original NUMERIC(15, 2) := 0;
+  v_refund_80 NUMERIC(15, 2) := 0;
+  v_profit_20 NUMERIC(15, 2) := 0;
+  v_debt NUMERIC(15, 2) := 0;
+  v_debt_credit NUMERIC(15, 2) := 0;
+  v_cash_refund NUMERIC(15, 2) := 0;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_manager_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính Trưởng chi nhánh';
+  END IF;
+
+  SELECT * INTO v_manager
+  FROM public.user_profiles
+  WHERE id = p_manager_id AND role = 'branch_manager' AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới có quyền duyệt phiếu điều chỉnh';
+  END IF;
+
+  SELECT * INTO v_req
+  FROM public.adjustment_requests
+  WHERE id = p_request_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy phiếu yêu cầu điều chỉnh';
+  END IF;
+
+  IF v_req.branch_id IS DISTINCT FROM v_manager.branch_id THEN
+    RAISE EXCEPTION 'Phiếu yêu cầu không thuộc chi nhánh của bạn';
+  END IF;
+
+  IF v_req.status <> 'pending' THEN
+    RAISE EXCEPTION 'Phiếu yêu cầu này đã được xử lý trước đó';
+  END IF;
+
+  UPDATE public.adjustment_requests
+  SET status = CASE WHEN p_approved THEN 'approved' ELSE 'rejected' END,
+      reviewed_by = p_manager_id,
+      reviewed_at = now()
+  WHERE id = p_request_id;
+
+  IF NOT p_approved THEN
+    INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+    VALUES (
+      v_req.branch_id,
+      p_manager_id,
+      'REJECT_ADJUSTMENT_REQUEST',
+      'adjustment_requests',
+      p_request_id,
+      jsonb_build_object('status', 'rejected', 'request_type', v_req.request_type),
+      COALESCE(v_req.note, 'Trưởng chi nhánh từ chối phiếu điều chỉnh')
+    );
+    RETURN;
+  END IF;
+
+  SELECT * INTO v_lot
+  FROM public.tile_lots
+  WHERE id = v_req.lot_id
+    AND branch_id = v_req.branch_id
+    AND product_id = v_req.product_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy lô gạch liên quan';
+  END IF;
+
+  SELECT * INTO v_order
+  FROM public.orders
+  WHERE id = v_req.order_id AND branch_id = v_req.branch_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy đơn hàng liên quan';
+  END IF;
+
+  IF v_req.request_type = 'breakage_replace' THEN
+    IF v_lot.qty_on_hand < v_req.qty_boxes THEN
+      RAISE EXCEPTION 'Không đủ tồn kho lô gạch để xuất bù bể vỡ';
+    END IF;
+
+    SELECT COALESCE(cost_price, 0) INTO v_cost_price
+    FROM public.product_costs
+    WHERE product_id = v_req.product_id;
+
+    v_expense_amount := COALESCE(v_cost_price, 0) * v_req.qty_boxes;
+
+    UPDATE public.tile_lots
+    SET qty_on_hand = qty_on_hand - v_req.qty_boxes
+    WHERE id = v_req.lot_id;
+
+    INSERT INTO public.inventory_transactions (
+      branch_id, order_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note
+    )
+    VALUES (
+      v_req.branch_id,
+      v_req.order_id,
+      v_req.product_id,
+      v_req.lot_id,
+      'breakage_out',
+      -v_req.qty_boxes,
+      p_manager_id,
+      COALESCE(v_req.note, 'Xuất bù bể vỡ đơn ' || v_order.order_code)
+    );
+
+    INSERT INTO public.branch_expenses (
+      branch_id, expense_type, amount, order_id, description, created_by
+    )
+    VALUES (
+      v_req.branch_id,
+      'breakage',
+      v_expense_amount,
+      v_req.order_id,
+      'Chi phí bể vỡ ' || v_req.qty_boxes || ' thùng (đơn ' || v_order.order_code || '): ' || COALESCE(v_req.note, ''),
+      p_manager_id
+    );
+
+    INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+    VALUES (
+      v_req.branch_id,
+      p_manager_id,
+      'APPROVE_BREAKAGE_REPLACE',
+      'adjustment_requests',
+      p_request_id,
+      jsonb_build_object(
+        'status', 'approved',
+        'qty_boxes', v_req.qty_boxes,
+        'expense_amount', v_expense_amount
+      ),
+      COALESCE(v_req.note, 'Duyệt xuất bù bể vỡ & hạch toán theo giá vốn')
+    );
+
+  ELSIF v_req.request_type = 'return_80' THEN
+    v_unit_price := COALESCE(NULLIF(v_req.unit_price, 0), 0);
+    IF v_unit_price = 0 THEN
+      SELECT oi.unit_price INTO v_unit_price
+      FROM public.order_items oi
+      WHERE oi.order_id = v_req.order_id AND oi.product_id = v_req.product_id
+      ORDER BY oi.created_at
+      LIMIT 1;
+    END IF;
+    IF COALESCE(v_unit_price, 0) = 0 THEN
+      SELECT retail_price INTO v_unit_price
+      FROM public.products
+      WHERE id = v_req.product_id;
+    END IF;
+
+    v_original := v_req.qty_boxes * COALESCE(v_unit_price, 0);
+    v_refund_80 := ROUND(v_original * 0.80, 0);
+    v_profit_20 := v_original - v_refund_80;
+
+    UPDATE public.tile_lots
+    SET qty_on_hand = qty_on_hand + v_req.qty_boxes
+    WHERE id = v_req.lot_id;
+
+    INSERT INTO public.inventory_transactions (
+      branch_id, order_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note
+    )
+    VALUES (
+      v_req.branch_id,
+      v_req.order_id,
+      v_req.product_id,
+      v_req.lot_id,
+      'return_in',
+      v_req.qty_boxes,
+      p_manager_id,
+      'Nhập hoàn hàng đơn ' || v_order.order_code || ': ' || COALESCE(v_req.note, '')
+    );
+
+    INSERT INTO public.return_records (
+      branch_id, order_id, product_id, lot_id, qty_boxes, original_value, refund_amount_80, profit_fee_20, processed_by, note
+    )
+    VALUES (
+      v_req.branch_id,
+      v_req.order_id,
+      v_req.product_id,
+      v_req.lot_id,
+      v_req.qty_boxes,
+      v_original,
+      v_refund_80,
+      v_profit_20,
+      p_manager_id,
+      COALESCE(v_req.note, 'Hoàn hàng nguyên đai kiện 80%')
+    );
+
+    -- Ưu tiên trừ công nợ khách hàng trước, chỉ chi tiền mặt/CK phần vượt quá dư nợ
+    IF v_order.customer_id IS NOT NULL THEN
+      SELECT * INTO v_customer
+      FROM public.customers
+      WHERE id = v_order.customer_id
+      FOR UPDATE;
+
+      v_debt := GREATEST(0, COALESCE(v_customer.debt_balance, 0));
+      v_debt_credit := LEAST(v_debt, v_refund_80);
+
+      IF v_debt_credit > 0 THEN
+        UPDATE public.customers
+        SET debt_balance = GREATEST(0, COALESCE(debt_balance, 0) - v_debt_credit)
+        WHERE id = v_order.customer_id;
+      END IF;
+    ELSE
+      v_debt := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
+      v_debt_credit := LEAST(v_debt, v_refund_80);
+    END IF;
+
+    IF v_debt_credit > 0 THEN
+      UPDATE public.orders
+      SET paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_debt_credit),
+          updated_at = now()
+      WHERE id = v_req.order_id;
+    END IF;
+
+    v_cash_refund := v_refund_80 - v_debt_credit;
+    IF v_cash_refund > 0 THEN
+      INSERT INTO public.cashflow_transactions (
+        branch_id, direction, category, payment_method, amount, order_id, customer_id, note, created_by
+      )
+      VALUES (
+        v_req.branch_id,
+        'out',
+        'return_refund_80',
+        'bank_transfer',
+        v_cash_refund,
+        v_req.order_id,
+        v_order.customer_id,
+        'Hoàn tiền 80% phần dư sau trừ nợ đơn ' || v_order.order_code || ' (20% vào lợi nhuận)',
+        p_manager_id
+      );
+    END IF;
+
+    INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+    VALUES (
+      v_req.branch_id,
+      p_manager_id,
+      'APPROVE_RETURN_80',
+      'adjustment_requests',
+      p_request_id,
+      jsonb_build_object(
+        'status', 'approved',
+        'qty_boxes', v_req.qty_boxes,
+        'refund_80', v_refund_80,
+        'debt_credited', v_debt_credit,
+        'cash_refunded', v_cash_refund,
+        'profit_20', v_profit_20
+      ),
+      COALESCE(v_req.note, 'Duyệt hoàn hàng 80% (ưu tiên trừ công nợ trước)')
+    );
+  END IF;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- E1. Hàm trực tiếp ghi nhận bể vỡ (chỉ dành cho Trưởng chi nhánh - đọc giá vốn từ product_costs)
 CREATE OR REPLACE FUNCTION public.record_breakage_and_replace(
   p_branch_id UUID,
   p_order_id UUID,
@@ -292,32 +1322,54 @@ CREATE OR REPLACE FUNCTION public.record_breakage_and_replace(
 )
 RETURNS VOID AS $$
 DECLARE
-  v_cost_price NUMERIC(15, 2);
-  v_expense_amount NUMERIC(15, 2);
+  v_actor RECORD;
+  v_lot RECORD;
+  v_cost_price NUMERIC(15, 2) := 0;
+  v_expense_amount NUMERIC(15, 2) := 0;
 BEGIN
-  SELECT cost_price INTO v_cost_price FROM products WHERE id = p_product_id;
-  v_expense_amount := COALESCE(v_cost_price, 0) * p_qty_boxes;
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính Trưởng chi nhánh';
+  END IF;
 
-  UPDATE tile_lots
-  SET qty_on_hand = qty_on_hand - p_qty_boxes
-  WHERE id = p_lot_id AND qty_on_hand >= p_qty_boxes;
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true AND branch_id = p_branch_id;
 
   IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới có quyền xử lý bể vỡ trực tiếp';
+  END IF;
+
+  SELECT COALESCE(cost_price, 0) INTO v_cost_price
+  FROM public.product_costs
+  WHERE product_id = p_product_id;
+
+  v_expense_amount := COALESCE(v_cost_price, 0) * p_qty_boxes;
+
+  SELECT * INTO v_lot
+  FROM public.tile_lots
+  WHERE id = p_lot_id AND branch_id = p_branch_id AND product_id = p_product_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_lot.qty_on_hand < p_qty_boxes THEN
     RAISE EXCEPTION 'Không đủ tồn kho lô gạch để xuất bù bể vỡ';
   END IF;
 
-  INSERT INTO inventory_transactions (branch_id, order_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note)
+  UPDATE public.tile_lots
+  SET qty_on_hand = qty_on_hand - p_qty_boxes
+  WHERE id = p_lot_id;
+
+  INSERT INTO public.inventory_transactions (branch_id, order_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note)
   VALUES (p_branch_id, p_order_id, p_product_id, p_lot_id, 'breakage_out', -p_qty_boxes, p_actor_id, p_note);
 
-  INSERT INTO branch_expenses (branch_id, expense_type, amount, order_id, description, created_by)
-  VALUES (p_branch_id, 'breakage', v_expense_amount, p_order_id, 'Chi phí bể vỡ ' || p_qty_boxes || ' thùng: ' || p_note, p_actor_id);
+  INSERT INTO public.branch_expenses (branch_id, expense_type, amount, order_id, description, created_by)
+  VALUES (p_branch_id, 'breakage', v_expense_amount, p_order_id, 'Chi phí bể vỡ ' || p_qty_boxes || ' thùng: ' || COALESCE(p_note, ''), p_actor_id);
 
-  INSERT INTO audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
   VALUES (p_branch_id, p_actor_id, 'RECORD_BREAKAGE', 'branch_expenses', p_order_id, jsonb_build_object('qty_boxes', p_qty_boxes, 'expense_amount', v_expense_amount), p_note);
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
--- C. Xử lý hoàn hàng 80% -> Cộng lại kho + Hoàn 80% cho khách + 20% vào Lợi nhuận
+-- E2. Hàm trực tiếp xử lý hoàn hàng 80% (chỉ dành cho Trưởng chi nhánh - trừ công nợ trước)
 CREATE OR REPLACE FUNCTION public.process_return_80_percent(
   p_branch_id UUID,
   p_order_id UUID,
@@ -330,39 +1382,500 @@ CREATE OR REPLACE FUNCTION public.process_return_80_percent(
 )
 RETURNS VOID AS $$
 DECLARE
+  v_actor RECORD;
+  v_order RECORD;
+  v_customer RECORD;
   v_original NUMERIC(15, 2);
   v_refund_80 NUMERIC(15, 2);
   v_profit_20 NUMERIC(15, 2);
+  v_debt NUMERIC(15, 2) := 0;
+  v_debt_credit NUMERIC(15, 2) := 0;
+  v_cash_refund NUMERIC(15, 2) := 0;
 BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính Trưởng chi nhánh';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true AND branch_id = p_branch_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới có quyền xử lý hoàn hàng trực tiếp';
+  END IF;
+
+  SELECT * INTO v_order
+  FROM public.orders
+  WHERE id = p_order_id AND branch_id = p_branch_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy đơn hàng';
+  END IF;
+
+  PERFORM 1
+  FROM public.tile_lots
+  WHERE id = p_lot_id AND branch_id = p_branch_id AND product_id = p_product_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy lô gạch liên quan';
+  END IF;
+
   v_original := p_qty_boxes * p_unit_price;
   v_refund_80 := ROUND(v_original * 0.80, 0);
   v_profit_20 := v_original - v_refund_80;
 
-  UPDATE tile_lots
+  UPDATE public.tile_lots
   SET qty_on_hand = qty_on_hand + p_qty_boxes
   WHERE id = p_lot_id;
 
-  INSERT INTO inventory_transactions (branch_id, order_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note)
-  VALUES (p_branch_id, p_order_id, p_product_id, p_lot_id, 'return_in', p_qty_boxes, p_actor_id, 'Nhập hoàn hàng: ' || p_note);
+  INSERT INTO public.inventory_transactions (branch_id, order_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note)
+  VALUES (p_branch_id, p_order_id, p_product_id, p_lot_id, 'return_in', p_qty_boxes, p_actor_id, 'Nhập hoàn hàng: ' || COALESCE(p_note, ''));
 
-  INSERT INTO return_records (branch_id, order_id, product_id, lot_id, qty_boxes, original_value, refund_amount_80, profit_fee_20, processed_by, note)
+  INSERT INTO public.return_records (branch_id, order_id, product_id, lot_id, qty_boxes, original_value, refund_amount_80, profit_fee_20, processed_by, note)
   VALUES (p_branch_id, p_order_id, p_product_id, p_lot_id, p_qty_boxes, v_original, v_refund_80, v_profit_20, p_actor_id, p_note);
 
-  INSERT INTO cashflow_transactions (branch_id, direction, category, payment_method, amount, order_id, note, created_by)
-  VALUES (p_branch_id, 'out', 'return_refund_80', 'bank_transfer', v_refund_80, p_order_id, 'Hoàn tiền 80% giá trị hàng trả (giữ lại 20% lợi nhuận)', p_actor_id);
+  IF v_order.customer_id IS NOT NULL THEN
+    SELECT * INTO v_customer
+    FROM public.customers
+    WHERE id = v_order.customer_id
+    FOR UPDATE;
 
-  INSERT INTO audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
-  VALUES (p_branch_id, p_actor_id, 'RETURN_80_PERCENT', 'return_records', p_order_id, jsonb_build_object('qty_boxes', p_qty_boxes, 'refund_80', v_refund_80, 'profit_20', v_profit_20), p_note);
+    v_debt := GREATEST(0, COALESCE(v_customer.debt_balance, 0));
+    v_debt_credit := LEAST(v_debt, v_refund_80);
+
+    IF v_debt_credit > 0 THEN
+      UPDATE public.customers
+      SET debt_balance = GREATEST(0, COALESCE(debt_balance, 0) - v_debt_credit)
+      WHERE id = v_order.customer_id;
+    END IF;
+  ELSE
+    v_debt := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
+    v_debt_credit := LEAST(v_debt, v_refund_80);
+  END IF;
+
+  IF v_debt_credit > 0 THEN
+    UPDATE public.orders
+    SET paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_debt_credit),
+        updated_at = now()
+    WHERE id = p_order_id;
+  END IF;
+
+  v_cash_refund := v_refund_80 - v_debt_credit;
+  IF v_cash_refund > 0 THEN
+    INSERT INTO public.cashflow_transactions (
+      branch_id, direction, category, payment_method, amount, order_id, customer_id, note, created_by
+    )
+    VALUES (
+      p_branch_id, 'out', 'return_refund_80', 'bank_transfer', v_cash_refund, p_order_id, v_order.customer_id,
+      'Hoàn tiền 80% phần dư sau trừ nợ (giữ lại 20% lợi nhuận)', p_actor_id
+    );
+  END IF;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    p_branch_id,
+    p_actor_id,
+    'RETURN_80_PERCENT',
+    'return_records',
+    p_order_id,
+    jsonb_build_object('qty_boxes', p_qty_boxes, 'refund_80', v_refund_80, 'debt_credited', v_debt_credit, 'cash_refunded', v_cash_refund, 'profit_20', v_profit_20),
+    p_note
+  );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- F. Thu công nợ khách hàng (NVKD thu đơn của mình / Trưởng CN thu mọi đơn)
+CREATE OR REPLACE FUNCTION public.collect_customer_debt(
+  p_branch_id UUID,
+  p_order_id UUID,
+  p_customer_id UUID,
+  p_amount NUMERIC,
+  p_payment_method TEXT,
+  p_actor_id UUID,
+  p_note TEXT DEFAULT NULL
+)
+RETURNS VOID AS $$
+DECLARE
+  v_actor RECORD;
+  v_order RECORD;
+  v_customer RECORD;
+  v_customer_id UUID;
+  v_remaining NUMERIC(15, 2) := 0;
+  v_method TEXT;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người thu công nợ';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id
+    AND branch_id = p_branch_id
+    AND is_active = true
+    AND role IN ('sales', 'branch_manager');
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Bạn không có quyền thu công nợ khách hàng';
+  END IF;
+
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE EXCEPTION 'Số tiền thu nợ phải lớn hơn 0';
+  END IF;
+
+  v_method := COALESCE(NULLIF(TRIM(COALESCE(p_payment_method, '')), ''), 'bank_transfer');
+  IF v_method NOT IN ('cash', 'bank_transfer', 'card') THEN
+    RAISE EXCEPTION 'Phương thức thanh toán không hợp lệ';
+  END IF;
+
+  IF p_order_id IS NOT NULL THEN
+    SELECT * INTO v_order
+    FROM public.orders
+    WHERE id = p_order_id AND branch_id = p_branch_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Không tìm thấy đơn hàng thuộc chi nhánh';
+    END IF;
+
+    IF v_actor.role = 'sales' AND v_order.sales_id IS DISTINCT FROM p_actor_id THEN
+      RAISE EXCEPTION 'NVKD chỉ được thu nợ các đơn hàng do mình phụ trách';
+    END IF;
+
+    v_remaining := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
+    IF p_amount > v_remaining THEN
+      RAISE EXCEPTION 'Số tiền thu (%) vượt quá dư nợ còn lại của đơn (%)', p_amount, v_remaining;
+    END IF;
+
+    v_customer_id := COALESCE(p_customer_id, v_order.customer_id);
+
+    UPDATE public.orders
+    SET paid_amount = COALESCE(paid_amount, 0) + p_amount,
+        updated_at = now()
+    WHERE id = p_order_id;
+  ELSE
+    IF p_customer_id IS NULL THEN
+      RAISE EXCEPTION 'Cần chỉ định đơn hàng hoặc khách hàng để thu nợ';
+    END IF;
+    v_customer_id := p_customer_id;
+  END IF;
+
+  IF v_customer_id IS NOT NULL THEN
+    SELECT * INTO v_customer
+    FROM public.customers
+    WHERE id = v_customer_id AND branch_id = p_branch_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Không tìm thấy khách hàng thuộc chi nhánh';
+    END IF;
+
+    IF v_actor.role = 'sales' AND p_order_id IS NULL AND v_customer.assigned_sales_id IS DISTINCT FROM p_actor_id THEN
+      RAISE EXCEPTION 'NVKD chỉ được thu nợ khách hàng do mình phụ trách';
+    END IF;
+
+    IF p_order_id IS NULL AND p_amount > COALESCE(v_customer.debt_balance, 0) THEN
+      RAISE EXCEPTION 'Số tiền thu (%) vượt quá dư nợ khách hàng (%)', p_amount, COALESCE(v_customer.debt_balance, 0);
+    END IF;
+
+    UPDATE public.customers
+    SET debt_balance = GREATEST(0, COALESCE(debt_balance, 0) - p_amount)
+    WHERE id = v_customer_id;
+  END IF;
+
+  INSERT INTO public.cashflow_transactions (
+    branch_id, direction, category, payment_method, amount, order_id, customer_id, collected_by, note, created_by
+  )
+  VALUES (
+    p_branch_id,
+    'in',
+    'debt_collection',
+    v_method,
+    p_amount,
+    p_order_id,
+    v_customer_id,
+    p_actor_id,
+    COALESCE(NULLIF(TRIM(COALESCE(p_note, '')), ''), 'Thu công nợ khách hàng'),
+    p_actor_id
+  );
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    p_branch_id,
+    p_actor_id,
+    'COLLECT_CUSTOMER_DEBT',
+    CASE WHEN p_order_id IS NOT NULL THEN 'orders' ELSE 'customers' END,
+    COALESCE(p_order_id, v_customer_id),
+    jsonb_build_object(
+      'order_id', p_order_id,
+      'customer_id', v_customer_id,
+      'amount', p_amount,
+      'payment_method', v_method
+    ),
+    COALESCE(NULLIF(TRIM(COALESCE(p_note, '')), ''), 'Ghi nhận thu công nợ khách hàng')
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- G. Ghi nhận chi phí vận hành ngoài đơn (dầu xe, bốc xếp, điện nước, hoa hồng)
+CREATE OR REPLACE FUNCTION public.record_operating_expense(
+  p_branch_id UUID,
+  p_expense_type TEXT,
+  p_amount NUMERIC,
+  p_description TEXT,
+  p_actor_id UUID,
+  p_payment_method TEXT DEFAULT 'cash',
+  p_expense_date DATE DEFAULT CURRENT_DATE,
+  p_order_id UUID DEFAULT NULL
+)
+RETURNS UUID AS $$
+DECLARE
+  v_actor RECORD;
+  v_method TEXT;
+  v_expense_id UUID;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính Trưởng chi nhánh';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true AND branch_id = p_branch_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới được nhập chi phí vận hành';
+  END IF;
+
+  IF p_expense_type NOT IN ('breakage', 'delivery_fuel', 'loading_labor', 'utilities', 'commission', 'other') THEN
+    RAISE EXCEPTION 'Loại chi phí không hợp lệ';
+  END IF;
+
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE EXCEPTION 'Số tiền chi phí phải lớn hơn 0';
+  END IF;
+
+  IF NULLIF(TRIM(COALESCE(p_description, '')), '') IS NULL THEN
+    RAISE EXCEPTION 'Vui lòng nhập nội dung chi phí';
+  END IF;
+
+  v_method := COALESCE(NULLIF(TRIM(COALESCE(p_payment_method, '')), ''), 'cash');
+  IF v_method NOT IN ('cash', 'bank_transfer', 'card') THEN
+    RAISE EXCEPTION 'Phương thức chi tiền không hợp lệ';
+  END IF;
+
+  INSERT INTO public.branch_expenses (
+    branch_id, expense_type, amount, order_id, description, created_by, expense_date
+  )
+  VALUES (
+    p_branch_id, p_expense_type, p_amount, p_order_id, TRIM(p_description), p_actor_id, COALESCE(p_expense_date, CURRENT_DATE)
+  )
+  RETURNING id INTO v_expense_id;
+
+  INSERT INTO public.cashflow_transactions (
+    branch_id, direction, category, payment_method, amount, order_id, note, tx_date, created_by
+  )
+  VALUES (
+    p_branch_id, 'out', 'operating_expense', v_method, p_amount, p_order_id, TRIM(p_description), COALESCE(p_expense_date, CURRENT_DATE), p_actor_id
+  );
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    p_branch_id,
+    p_actor_id,
+    'RECORD_OPERATING_EXPENSE',
+    'branch_expenses',
+    v_expense_id,
+    jsonb_build_object('expense_type', p_expense_type, 'amount', p_amount, 'payment_method', v_method),
+    TRIM(p_description)
+  );
+
+  RETURN v_expense_id;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- H. Nhập hàng loạt tồn kho theo lô (chế độ 'add' nhập thêm hoặc 'overwrite' kiểm kê ghi đè)
+CREATE OR REPLACE FUNCTION public.bulk_import_tile_lots(
+  p_branch_id UUID,
+  p_mode TEXT,
+  p_rows JSONB,
+  p_actor_id UUID,
+  p_note TEXT DEFAULT NULL
+)
+RETURNS INTEGER AS $$
+DECLARE
+  v_actor RECORD;
+  v_row JSONB;
+  v_product_id UUID;
+  v_lot_code TEXT;
+  v_shade_tone TEXT;
+  v_qty INTEGER;
+  v_lot RECORD;
+  v_new_qty INTEGER;
+  v_delta INTEGER;
+  v_tx_type TEXT;
+  v_count INTEGER := 0;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người nhập kho';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id
+    AND branch_id = p_branch_id
+    AND is_active = true
+    AND role IN ('warehouse', 'branch_manager');
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Thủ kho hoặc Trưởng chi nhánh mới được nhập tồn kho lô';
+  END IF;
+
+  IF p_mode NOT IN ('add', 'overwrite') THEN
+    RAISE EXCEPTION 'Chế độ nhập kho không hợp lệ (chỉ hỗ trợ add hoặc overwrite)';
+  END IF;
+
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) = 0 THEN
+    RAISE EXCEPTION 'Danh sách lô gạch cần nhập đang trống';
+  END IF;
+
+  FOR v_row IN SELECT * FROM jsonb_array_elements(p_rows) LOOP
+    v_product_id := NULL;
+    IF NULLIF(TRIM(COALESCE(v_row->>'product_id', '')), '') IS NOT NULL THEN
+      SELECT id INTO v_product_id
+      FROM public.products
+      WHERE id = (v_row->>'product_id')::UUID;
+    ELSIF NULLIF(TRIM(COALESCE(v_row->>'sku', '')), '') IS NOT NULL THEN
+      SELECT id INTO v_product_id
+      FROM public.products
+      WHERE UPPER(sku) = UPPER(TRIM(v_row->>'sku'));
+    END IF;
+
+    IF v_product_id IS NULL THEN
+      RAISE EXCEPTION 'Không tìm thấy sản phẩm tương ứng (SKU: %)', COALESCE(v_row->>'sku', v_row->>'product_id', '?');
+    END IF;
+
+    v_lot_code := UPPER(TRIM(COALESCE(v_row->>'lot_code', '')));
+    IF v_lot_code = '' THEN
+      RAISE EXCEPTION 'Thiếu mã lô (lot_code)';
+    END IF;
+
+    v_shade_tone := NULLIF(TRIM(COALESCE(v_row->>'shade_tone', '')), '');
+    v_qty := COALESCE((v_row->>'qty')::INTEGER, (v_row->>'qty_on_hand')::INTEGER);
+
+    IF v_qty IS NULL OR v_qty < 0 THEN
+      RAISE EXCEPTION 'Số lượng lô % không hợp lệ', v_lot_code;
+    END IF;
+
+    IF p_mode = 'add' AND v_qty = 0 THEN
+      RAISE EXCEPTION 'Số lượng nhập thêm của lô % phải lớn hơn 0', v_lot_code;
+    END IF;
+
+    SELECT * INTO v_lot
+    FROM public.tile_lots
+    WHERE branch_id = p_branch_id
+      AND product_id = v_product_id
+      AND lot_code = v_lot_code
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      INSERT INTO public.tile_lots (branch_id, product_id, lot_code, shade_tone, qty_on_hand, qty_reserved)
+      VALUES (p_branch_id, v_product_id, v_lot_code, v_shade_tone, v_qty, 0)
+      RETURNING * INTO v_lot;
+
+      v_delta := v_qty;
+      v_tx_type := CASE WHEN p_mode = 'add' THEN 'import_purchase' ELSE 'stocktake_adjust' END;
+    ELSE
+      IF p_mode = 'add' THEN
+        v_new_qty := v_lot.qty_on_hand + v_qty;
+        v_delta := v_qty;
+        v_tx_type := 'import_purchase';
+      ELSE
+        v_new_qty := v_qty;
+        v_delta := v_qty - v_lot.qty_on_hand;
+        v_tx_type := 'stocktake_adjust';
+      END IF;
+
+      UPDATE public.tile_lots
+      SET qty_on_hand = v_new_qty,
+          shade_tone = COALESCE(v_shade_tone, shade_tone)
+      WHERE id = v_lot.id;
+    END IF;
+
+    INSERT INTO public.inventory_transactions (
+      branch_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note
+    )
+    VALUES (
+      p_branch_id,
+      v_product_id,
+      v_lot.id,
+      v_tx_type,
+      v_delta,
+      p_actor_id,
+      COALESCE(
+        NULLIF(TRIM(COALESCE(p_note, '')), ''),
+        CASE
+          WHEN p_mode = 'add' THEN 'Import nhập thêm lô ' || v_lot_code
+          ELSE 'Import kiểm kê ghi đè lô ' || v_lot_code
+        END
+      )
+    );
+
+    v_count := v_count + 1;
+  END LOOP;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, new_data, reason)
+  VALUES (
+    p_branch_id,
+    p_actor_id,
+    'BULK_IMPORT_TILE_LOTS',
+    'tile_lots',
+    jsonb_build_object('mode', p_mode, 'imported_count', v_count),
+    COALESCE(NULLIF(TRIM(COALESCE(p_note, '')), ''), 'Import hàng loạt tồn kho lô (' || p_mode || ')')
+  );
+
+  RETURN v_count;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- Phân quyền EXECUTE cho RPCs
+REVOKE ALL ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.confirm_warehouse_export(UUID, UUID, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.confirm_warehouse_export(UUID, UUID, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.driver_accept_order(UUID, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.driver_accept_order(UUID, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.driver_confirm_delivery(UUID, UUID, TEXT, NUMERIC, NUMERIC, INTEGER, TEXT, NUMERIC, TEXT, BOOLEAN, TEXT, TEXT, TIMESTAMPTZ) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.driver_confirm_delivery(UUID, UUID, TEXT, NUMERIC, NUMERIC, INTEGER, TEXT, NUMERIC, TEXT, BOOLEAN, TEXT, TEXT, TIMESTAMPTZ) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.approve_adjustment_request(UUID, UUID, BOOLEAN) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.approve_adjustment_request(UUID, UUID, BOOLEAN) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.record_breakage_and_replace(UUID, UUID, UUID, UUID, INTEGER, UUID, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.record_breakage_and_replace(UUID, UUID, UUID, UUID, INTEGER, UUID, TEXT) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.process_return_80_percent(UUID, UUID, UUID, UUID, INTEGER, NUMERIC, UUID, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.process_return_80_percent(UUID, UUID, UUID, UUID, INTEGER, NUMERIC, UUID, TEXT) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.collect_customer_debt(UUID, UUID, UUID, NUMERIC, TEXT, UUID, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.collect_customer_debt(UUID, UUID, UUID, NUMERIC, TEXT, UUID, TEXT) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.record_operating_expense(UUID, TEXT, NUMERIC, TEXT, UUID, TEXT, DATE, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.record_operating_expense(UUID, TEXT, NUMERIC, TEXT, UUID, TEXT, DATE, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.bulk_import_tile_lots(UUID, TEXT, JSONB, UUID, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.bulk_import_tile_lots(UUID, TEXT, JSONB, UUID, TEXT) TO authenticated, service_role;
 
 -- ============================================================================
--- ROW LEVEL SECURITY (RLS) - MA TRẬN PHÂN QUYỀN TẠI TẦNG DATABASE
+-- 18. ROW LEVEL SECURITY (RLS) - MA TRẬN PHÂN QUYỀN TẠI TẦNG DATABASE
 -- ============================================================================
-
 ALTER TABLE branches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE products ENABLE ROW LEVEL SECURITY;
+ALTER TABLE product_costs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tile_lots ENABLE ROW LEVEL SECURITY;
 ALTER TABLE customers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
@@ -371,42 +1884,483 @@ ALTER TABLE inventory_transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE delivery_pods ENABLE ROW LEVEL SECURITY;
 ALTER TABLE branch_expenses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE return_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE adjustment_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cashflow_transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
 
--- Helper function lấy role của user hiện tại
-CREATE OR REPLACE FUNCTION public.current_user_role()
-RETURNS user_role AS $$
-  SELECT role FROM public.user_profiles WHERE id = auth.uid();
-$$ LANGUAGE sql STABLE SECURITY DEFINER;
+-- Dọn sạch toàn bộ policy cũ trước khi tạo mới (đảm bảo idempotent & không sót policy rộng)
+DROP POLICY IF EXISTS "Active users read branches" ON branches;
+DROP POLICY IF EXISTS "Manager updates own branch" ON branches;
 
--- Policies cơ bản cho nhân sự đã được kích hoạt (role <> 'pending')
-CREATE POLICY "Active users read branches" ON branches FOR SELECT USING (public.current_user_role() <> 'pending');
-CREATE POLICY "Users read own profile or manager reads all" ON user_profiles FOR SELECT USING (id = auth.uid() OR public.current_user_role() = 'branch_manager');
-CREATE POLICY "Manager updates user roles" ON user_profiles FOR UPDATE USING (public.current_user_role() = 'branch_manager');
+DROP POLICY IF EXISTS "Users read own profile or manager reads all" ON user_profiles;
+DROP POLICY IF EXISTS "Manager updates user roles" ON user_profiles;
+DROP POLICY IF EXISTS "Users read own profile" ON user_profiles;
+DROP POLICY IF EXISTS "Manager reads branch and pending profiles" ON user_profiles;
+DROP POLICY IF EXISTS "Warehouse reads active branch drivers" ON user_profiles;
+DROP POLICY IF EXISTS "Manager updates branch and pending profiles" ON user_profiles;
 
-CREATE POLICY "Active users read products" ON products FOR SELECT USING (public.current_user_role() <> 'pending');
-CREATE POLICY "Manager manages products" ON products FOR ALL USING (public.current_user_role() = 'branch_manager');
+DROP POLICY IF EXISTS "Active users read products" ON products;
+DROP POLICY IF EXISTS "Manager manages products" ON products;
 
-CREATE POLICY "Active users read tile_lots" ON tile_lots FOR SELECT USING (public.current_user_role() <> 'pending');
-CREATE POLICY "Warehouse & Manager update tile_lots" ON tile_lots FOR ALL USING (public.current_user_role() IN ('branch_manager', 'warehouse'));
+DROP POLICY IF EXISTS "Only Manager accesses product_costs" ON product_costs;
 
-CREATE POLICY "Sales & Manager manage orders" ON orders FOR ALL USING (public.current_user_role() IN ('branch_manager', 'sales'));
-CREATE POLICY "Warehouse & Driver read orders" ON orders FOR SELECT USING (public.current_user_role() IN ('warehouse', 'driver'));
+DROP POLICY IF EXISTS "Active users read tile_lots" ON tile_lots;
+DROP POLICY IF EXISTS "Warehouse & Manager update tile_lots" ON tile_lots;
 
-CREATE POLICY "Sales & Manager manage order_items" ON order_items FOR ALL USING (public.current_user_role() IN ('branch_manager', 'sales'));
-CREATE POLICY "Warehouse & Driver read order_items" ON order_items FOR SELECT USING (public.current_user_role() IN ('warehouse', 'driver'));
+DROP POLICY IF EXISTS "Manager manages branch customers" ON customers;
+DROP POLICY IF EXISTS "Sales reads branch customers" ON customers;
+DROP POLICY IF EXISTS "Sales inserts own branch customers" ON customers;
+DROP POLICY IF EXISTS "Sales updates own branch customers" ON customers;
 
-CREATE POLICY "Driver & Manager manage PODs" ON delivery_pods FOR ALL USING (public.current_user_role() IN ('branch_manager', 'driver'));
-CREATE POLICY "Sales & Warehouse read PODs" ON delivery_pods FOR SELECT USING (public.current_user_role() IN ('sales', 'warehouse'));
+DROP POLICY IF EXISTS "Sales & Manager manage orders" ON orders;
+DROP POLICY IF EXISTS "Warehouse & Driver read orders" ON orders;
+DROP POLICY IF EXISTS "Manager manages branch orders" ON orders;
+DROP POLICY IF EXISTS "Sales reads own branch orders" ON orders;
+DROP POLICY IF EXISTS "Sales creates own branch orders" ON orders;
+DROP POLICY IF EXISTS "Sales updates own pre-export orders" ON orders;
+DROP POLICY IF EXISTS "Warehouse reads branch orders" ON orders;
+DROP POLICY IF EXISTS "Driver reads assigned branch orders" ON orders;
 
--- Bảo mật tài chính: CHỈ Trưởng chi nhánh xem được Chi phí vận hành, Dòng tiền & Hoàn hàng
-CREATE POLICY "Only Manager accesses branch_expenses" ON branch_expenses FOR ALL USING (public.current_user_role() = 'branch_manager');
-CREATE POLICY "Only Manager accesses cashflow" ON cashflow_transactions FOR ALL USING (public.current_user_role() = 'branch_manager');
-CREATE POLICY "Manager & Sales read return_records" ON return_records FOR SELECT USING (public.current_user_role() IN ('branch_manager', 'sales'));
+DROP POLICY IF EXISTS "Sales & Manager manage order_items" ON order_items;
+DROP POLICY IF EXISTS "Warehouse & Driver read order_items" ON order_items;
+DROP POLICY IF EXISTS "Manager manages branch order_items" ON order_items;
+DROP POLICY IF EXISTS "Sales manages own order_items" ON order_items;
+DROP POLICY IF EXISTS "Warehouse reads branch order_items" ON order_items;
+DROP POLICY IF EXISTS "Driver reads assigned order_items" ON order_items;
+
+DROP POLICY IF EXISTS "Manager accesses branch inventory_transactions" ON inventory_transactions;
+DROP POLICY IF EXISTS "Warehouse & Sales read branch inventory_transactions" ON inventory_transactions;
+DROP POLICY IF EXISTS "Warehouse inserts branch inventory_transactions" ON inventory_transactions;
+
+DROP POLICY IF EXISTS "Driver & Manager manage PODs" ON delivery_pods;
+DROP POLICY IF EXISTS "Sales & Warehouse read PODs" ON delivery_pods;
+DROP POLICY IF EXISTS "Manager manages branch PODs" ON delivery_pods;
+DROP POLICY IF EXISTS "Driver manages assigned PODs" ON delivery_pods;
+DROP POLICY IF EXISTS "Sales reads own order PODs" ON delivery_pods;
+DROP POLICY IF EXISTS "Warehouse reads branch PODs" ON delivery_pods;
+
+DROP POLICY IF EXISTS "Only Manager accesses branch_expenses" ON branch_expenses;
+DROP POLICY IF EXISTS "Only Manager accesses cashflow" ON cashflow_transactions;
+DROP POLICY IF EXISTS "Manager & Sales read return_records" ON return_records;
+DROP POLICY IF EXISTS "Manager manages branch return_records" ON return_records;
+DROP POLICY IF EXISTS "Sales reads branch return_records" ON return_records;
+
+DROP POLICY IF EXISTS "Manager manages branch adjustment_requests" ON adjustment_requests;
+DROP POLICY IF EXISTS "Sales reads own branch adjustment_requests" ON adjustment_requests;
+DROP POLICY IF EXISTS "Sales inserts pending adjustment_requests" ON adjustment_requests;
+DROP POLICY IF EXISTS "Warehouse reads branch adjustment_requests" ON adjustment_requests;
+
+DROP POLICY IF EXISTS "Manager reads branch audit_logs" ON audit_logs;
+DROP POLICY IF EXISTS "Active users insert own branch audit_logs" ON audit_logs;
+
+-- 18.1 branches
+CREATE POLICY "Active users read branches"
+  ON branches FOR SELECT TO authenticated
+  USING (public.current_user_role() <> 'pending' AND id = public.current_user_branch_id());
+
+CREATE POLICY "Manager updates own branch"
+  ON branches FOR UPDATE TO authenticated
+  USING (public.current_user_role() = 'branch_manager' AND id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role() = 'branch_manager' AND id = public.current_user_branch_id());
+
+-- 18.2 user_profiles
+CREATE POLICY "Users read own profile"
+  ON user_profiles FOR SELECT TO authenticated
+  USING (id = auth.uid());
+
+CREATE POLICY "Manager reads branch and pending profiles"
+  ON user_profiles FOR SELECT TO authenticated
+  USING (
+    public.current_user_role() = 'branch_manager'
+    AND (
+      branch_id = public.current_user_branch_id()
+      OR (role = 'pending' AND branch_id IS NULL)
+    )
+  );
+
+CREATE POLICY "Warehouse reads active branch drivers"
+  ON user_profiles FOR SELECT TO authenticated
+  USING (
+    public.current_user_role() = 'warehouse'
+    AND branch_id = public.current_user_branch_id()
+    AND role = 'driver'
+    AND is_active = true
+  );
+
+CREATE POLICY "Manager updates branch and pending profiles"
+  ON user_profiles FOR UPDATE TO authenticated
+  USING (
+    public.current_user_role() = 'branch_manager'
+    AND (
+      branch_id = public.current_user_branch_id()
+      OR (role = 'pending' AND branch_id IS NULL)
+    )
+  )
+  WITH CHECK (
+    public.current_user_role() = 'branch_manager'
+    AND (
+      branch_id = public.current_user_branch_id()
+      OR branch_id IS NULL
+    )
+  );
+
+-- 18.3 products & product_costs (tách giá vốn chỉ cho Trưởng chi nhánh)
+CREATE POLICY "Active users read products"
+  ON products FOR SELECT TO authenticated
+  USING (public.current_user_role() <> 'pending');
+
+CREATE POLICY "Manager manages products"
+  ON products FOR ALL TO authenticated
+  USING (public.current_user_role() = 'branch_manager')
+  WITH CHECK (public.current_user_role() = 'branch_manager');
+
+CREATE POLICY "Only Manager accesses product_costs"
+  ON product_costs FOR ALL TO authenticated
+  USING (public.current_user_role() = 'branch_manager')
+  WITH CHECK (public.current_user_role() = 'branch_manager');
+
+-- 18.4 tile_lots
+CREATE POLICY "Active users read tile_lots"
+  ON tile_lots FOR SELECT TO authenticated
+  USING (public.current_user_role() <> 'pending' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Warehouse & Manager update tile_lots"
+  ON tile_lots FOR ALL TO authenticated
+  USING (public.current_user_role() IN ('branch_manager', 'warehouse') AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role() IN ('branch_manager', 'warehouse') AND branch_id = public.current_user_branch_id());
+
+-- 18.5 customers
+CREATE POLICY "Manager manages branch customers"
+  ON customers FOR ALL TO authenticated
+  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Sales reads branch customers"
+  ON customers FOR SELECT TO authenticated
+  USING (public.current_user_role() = 'sales' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Sales inserts own branch customers"
+  ON customers FOR INSERT TO authenticated
+  WITH CHECK (
+    public.current_user_role() = 'sales'
+    AND branch_id = public.current_user_branch_id()
+    AND (assigned_sales_id IS NULL OR assigned_sales_id = auth.uid())
+  );
+
+CREATE POLICY "Sales updates own branch customers"
+  ON customers FOR UPDATE TO authenticated
+  USING (
+    public.current_user_role() = 'sales'
+    AND branch_id = public.current_user_branch_id()
+    AND (assigned_sales_id = auth.uid() OR assigned_sales_id IS NULL)
+  )
+  WITH CHECK (
+    public.current_user_role() = 'sales'
+    AND branch_id = public.current_user_branch_id()
+    AND (assigned_sales_id = auth.uid() OR assigned_sales_id IS NULL)
+  );
+
+-- 18.6 orders & order_items
+CREATE POLICY "Manager manages branch orders"
+  ON orders FOR ALL TO authenticated
+  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Sales reads own branch orders"
+  ON orders FOR SELECT TO authenticated
+  USING (
+    public.current_user_role() = 'sales'
+    AND branch_id = public.current_user_branch_id()
+    AND sales_id = auth.uid()
+  );
+
+CREATE POLICY "Sales creates own branch orders"
+  ON orders FOR INSERT TO authenticated
+  WITH CHECK (
+    public.current_user_role() = 'sales'
+    AND branch_id = public.current_user_branch_id()
+    AND sales_id = auth.uid()
+    AND status::text IN ('draft_ai', 'pending_warehouse')
+  );
+
+CREATE POLICY "Sales updates own pre-export orders"
+  ON orders FOR UPDATE TO authenticated
+  USING (
+    public.current_user_role() = 'sales'
+    AND branch_id = public.current_user_branch_id()
+    AND sales_id = auth.uid()
+    AND status::text IN ('draft_ai', 'pending_warehouse')
+  )
+  WITH CHECK (
+    public.current_user_role() = 'sales'
+    AND branch_id = public.current_user_branch_id()
+    AND sales_id = auth.uid()
+    AND status::text IN ('draft_ai', 'pending_warehouse', 'cancelled')
+  );
+
+CREATE POLICY "Warehouse reads branch orders"
+  ON orders FOR SELECT TO authenticated
+  USING (public.current_user_role() = 'warehouse' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Driver reads assigned branch orders"
+  ON orders FOR SELECT TO authenticated
+  USING (
+    public.current_user_role() = 'driver'
+    AND branch_id = public.current_user_branch_id()
+    AND driver_id = auth.uid()
+  );
+
+CREATE POLICY "Manager manages branch order_items"
+  ON order_items FOR ALL TO authenticated
+  USING (
+    public.current_user_role() = 'branch_manager'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_items.order_id AND o.branch_id = public.current_user_branch_id()
+    )
+  )
+  WITH CHECK (
+    public.current_user_role() = 'branch_manager'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_items.order_id AND o.branch_id = public.current_user_branch_id()
+    )
+  );
+
+CREATE POLICY "Sales manages own order_items"
+  ON order_items FOR ALL TO authenticated
+  USING (
+    public.current_user_role() = 'sales'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_items.order_id
+        AND o.branch_id = public.current_user_branch_id()
+        AND o.sales_id = auth.uid()
+    )
+  )
+  WITH CHECK (
+    public.current_user_role() = 'sales'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_items.order_id
+        AND o.branch_id = public.current_user_branch_id()
+        AND o.sales_id = auth.uid()
+    )
+  );
+
+CREATE POLICY "Warehouse reads branch order_items"
+  ON order_items FOR SELECT TO authenticated
+  USING (
+    public.current_user_role() = 'warehouse'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_items.order_id AND o.branch_id = public.current_user_branch_id()
+    )
+  );
+
+CREATE POLICY "Driver reads assigned order_items"
+  ON order_items FOR SELECT TO authenticated
+  USING (
+    public.current_user_role() = 'driver'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_items.order_id
+        AND o.branch_id = public.current_user_branch_id()
+        AND o.driver_id = auth.uid()
+    )
+  );
+
+-- 18.7 inventory_transactions
+CREATE POLICY "Manager accesses branch inventory_transactions"
+  ON inventory_transactions FOR ALL TO authenticated
+  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Warehouse & Sales read branch inventory_transactions"
+  ON inventory_transactions FOR SELECT TO authenticated
+  USING (public.current_user_role() IN ('warehouse', 'sales') AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Warehouse inserts branch inventory_transactions"
+  ON inventory_transactions FOR INSERT TO authenticated
+  WITH CHECK (
+    public.current_user_role() = 'warehouse'
+    AND branch_id = public.current_user_branch_id()
+    AND performed_by = auth.uid()
+  );
+
+-- 18.8 delivery_pods
+CREATE POLICY "Manager manages branch PODs"
+  ON delivery_pods FOR ALL TO authenticated
+  USING (
+    public.current_user_role() = 'branch_manager'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = delivery_pods.order_id AND o.branch_id = public.current_user_branch_id()
+    )
+  )
+  WITH CHECK (
+    public.current_user_role() = 'branch_manager'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = delivery_pods.order_id AND o.branch_id = public.current_user_branch_id()
+    )
+  );
+
+CREATE POLICY "Driver manages assigned PODs"
+  ON delivery_pods FOR ALL TO authenticated
+  USING (
+    public.current_user_role() = 'driver'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = delivery_pods.order_id
+        AND o.branch_id = public.current_user_branch_id()
+        AND o.driver_id = auth.uid()
+    )
+  )
+  WITH CHECK (
+    public.current_user_role() = 'driver'
+    AND driver_id = auth.uid()
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = delivery_pods.order_id
+        AND o.branch_id = public.current_user_branch_id()
+        AND o.driver_id = auth.uid()
+    )
+  );
+
+CREATE POLICY "Sales reads own order PODs"
+  ON delivery_pods FOR SELECT TO authenticated
+  USING (
+    public.current_user_role() = 'sales'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = delivery_pods.order_id
+        AND o.branch_id = public.current_user_branch_id()
+        AND o.sales_id = auth.uid()
+    )
+  );
+
+CREATE POLICY "Warehouse reads branch PODs"
+  ON delivery_pods FOR SELECT TO authenticated
+  USING (
+    public.current_user_role() = 'warehouse'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = delivery_pods.order_id AND o.branch_id = public.current_user_branch_id()
+    )
+  );
+
+-- 18.9 adjustment_requests
+CREATE POLICY "Manager manages branch adjustment_requests"
+  ON adjustment_requests FOR ALL TO authenticated
+  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Sales reads own branch adjustment_requests"
+  ON adjustment_requests FOR SELECT TO authenticated
+  USING (
+    public.current_user_role() = 'sales'
+    AND branch_id = public.current_user_branch_id()
+    AND (
+      requested_by = auth.uid()
+      OR EXISTS (
+        SELECT 1 FROM public.orders o
+        WHERE o.id = adjustment_requests.order_id AND o.sales_id = auth.uid()
+      )
+    )
+  );
+
+CREATE POLICY "Sales inserts pending adjustment_requests"
+  ON adjustment_requests FOR INSERT TO authenticated
+  WITH CHECK (
+    public.current_user_role() = 'sales'
+    AND branch_id = public.current_user_branch_id()
+    AND requested_by = auth.uid()
+    AND status = 'pending'
+  );
+
+CREATE POLICY "Warehouse reads branch adjustment_requests"
+  ON adjustment_requests FOR SELECT TO authenticated
+  USING (public.current_user_role() = 'warehouse' AND branch_id = public.current_user_branch_id());
+
+-- 18.10 Bảo mật tài chính & audit: CHỈ Trưởng chi nhánh xem được Chi phí vận hành, Dòng tiền & Audit
+CREATE POLICY "Only Manager accesses branch_expenses"
+  ON branch_expenses FOR ALL TO authenticated
+  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Only Manager accesses cashflow"
+  ON cashflow_transactions FOR ALL TO authenticated
+  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Manager manages branch return_records"
+  ON return_records FOR ALL TO authenticated
+  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Sales reads branch return_records"
+  ON return_records FOR SELECT TO authenticated
+  USING (public.current_user_role() = 'sales' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Manager reads branch audit_logs"
+  ON audit_logs FOR SELECT TO authenticated
+  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Active users insert own branch audit_logs"
+  ON audit_logs FOR INSERT TO authenticated
+  WITH CHECK (
+    public.current_user_role() <> 'pending'
+    AND branch_id = public.current_user_branch_id()
+    AND actor_id = auth.uid()
+  );
 
 -- ============================================================================
--- STORAGE BUCKETS (Ảnh giao hàng POD & Ảnh gạch bể vỡ)
+-- 19. STORAGE BUCKETS & POLICIES (Ảnh giao hàng POD & Ảnh gạch bể vỡ)
+-- Lưu ý: Không chạy ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY
+-- vì RLS đã bật sẵn bởi supabase_storage_admin.
 -- ============================================================================
 INSERT INTO storage.buckets (id, name, public) VALUES ('pod-images', 'pod-images', true) ON CONFLICT (id) DO NOTHING;
 INSERT INTO storage.buckets (id, name, public) VALUES ('breakage-images', 'breakage-images', true) ON CONFLICT (id) DO NOTHING;
+
+DROP POLICY IF EXISTS "Public read pod and breakage images" ON storage.objects;
+DROP POLICY IF EXISTS "Drivers and managers upload pod images" ON storage.objects;
+DROP POLICY IF EXISTS "Active staff upload breakage images" ON storage.objects;
+DROP POLICY IF EXISTS "Owners and managers update or delete branch images" ON storage.objects;
+DROP POLICY IF EXISTS "Owners and managers delete branch images" ON storage.objects;
+
+CREATE POLICY "Public read pod and breakage images"
+  ON storage.objects FOR SELECT
+  USING (bucket_id IN ('pod-images', 'breakage-images'));
+
+CREATE POLICY "Drivers and managers upload pod images"
+  ON storage.objects FOR INSERT TO authenticated
+  WITH CHECK (
+    bucket_id = 'pod-images'
+    AND public.current_user_role() IN ('driver', 'branch_manager')
+  );
+
+CREATE POLICY "Active staff upload breakage images"
+  ON storage.objects FOR INSERT TO authenticated
+  WITH CHECK (
+    bucket_id = 'breakage-images'
+    AND public.current_user_role() IN ('driver', 'sales', 'warehouse', 'branch_manager')
+  );
+
+CREATE POLICY "Owners and managers update or delete branch images"
+  ON storage.objects FOR UPDATE TO authenticated
+  USING (
+    bucket_id IN ('pod-images', 'breakage-images')
+    AND (owner = auth.uid() OR public.current_user_role() = 'branch_manager')
+  )
+  WITH CHECK (
+    bucket_id IN ('pod-images', 'breakage-images')
+    AND (owner = auth.uid() OR public.current_user_role() = 'branch_manager')
+  );
+
+CREATE POLICY "Owners and managers delete branch images"
+  ON storage.objects FOR DELETE TO authenticated
+  USING (
+    bucket_id IN ('pod-images', 'breakage-images')
+    AND (owner = auth.uid() OR public.current_user_role() = 'branch_manager')
+  );
