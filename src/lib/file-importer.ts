@@ -244,7 +244,10 @@ export async function parseSpreadsheetRows(buffer: ArrayBuffer): Promise<RawRow[
   const bytes = new Uint8Array(buffer);
   const workbook = isZipOrOleSpreadsheet(bytes)
     ? XLSX.read(bytes, { type: 'array' })
-    : XLSX.read(new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, ''), { type: 'string' });
+    : XLSX.read(new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, ''), {
+        type: 'string',
+        raw: true,
+      });
 
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) {
@@ -313,7 +316,7 @@ function clusterPdfTextItemsIntoRows(items: PdfTextItemLike[], yTolerance = 4): 
     .sort((a, b) => b.y - a.y)
     .map((cluster) => {
       const sorted = [...cluster.items].sort((a, b) => a.x - b.x);
-      const cells: Array<{ x: number; endX: number; text: string }> = [];
+      const cells: Array<{ x: number; endX: number; text: string; hasTrailingSpace: boolean }> = [];
 
       for (const item of sorted) {
         const prev = cells[cells.length - 1];
@@ -325,13 +328,22 @@ function clusterPdfTextItemsIntoRows(items: PdfTextItemLike[], yTolerance = 4): 
         const mergeThreshold = prev && prev.endX > prev.x ? 6 : 4;
 
         if (prev && gap <= mergeThreshold) {
-          prev.text = `${prev.text} ${item.str}`.replace(/\s+/g, ' ').trim();
+          const hasBoundarySpace = prev.hasTrailingSpace || /^\s/.test(item.str);
+          const joiner = hasBoundarySpace || gap > 1 ? ' ' : '';
+          const nextChunk = item.str.trim();
+          if (nextChunk) {
+            prev.text = prev.text
+              ? `${prev.text}${joiner}${nextChunk}`.replace(/\s+/g, ' ').trim()
+              : nextChunk;
+          }
+          prev.hasTrailingSpace = /\s$/.test(item.str);
           prev.endX = item.width > 0 ? Math.max(prev.endX, item.x + item.width) : prev.endX;
         } else {
           cells.push({
             x: item.x,
             endX: item.width > 0 ? item.x + item.width : item.x,
             text: item.str.trim(),
+            hasTrailingSpace: /\s$/.test(item.str),
           });
         }
       }
@@ -508,7 +520,7 @@ export function normalizeVietnamPhone(rawPhone: RawCellValue): string {
   if (cleaned.startsWith('84') && (cleaned.length === 11 || cleaned.length === 12)) {
     return `0${cleaned.slice(2)}`;
   }
-  if (/^[35789]\d{8}$/.test(cleaned)) {
+  if (/^(?:2\d{9}|[35789]\d{8})$/.test(cleaned)) {
     return `0${cleaned}`;
   }
 
@@ -615,7 +627,7 @@ export function mapProductImportRows(
       .map((sku) => sku.trim().toUpperCase())
       .filter(Boolean)
   );
-  const seenSkus = new Map<string, number>();
+  const seenEntries = new Map<string, number>();
 
   const previewRows: ImportPreviewRow<ProductImportRow>[] = rows.map((raw, idx) => {
     const rowIndex = idx + 1;
@@ -627,13 +639,23 @@ export function mapProductImportRows(
     const rawSize = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.size_label));
     const material = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.material)) || 'Porcelain';
     const surface = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.surface)) || 'Bóng kiếng';
+    const lotCode = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.lot_code)).toUpperCase();
+    const shadeTone = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.shade_tone));
 
     if (!sku) {
       errors.push('Thiếu mã SKU sản phẩm');
-    } else if (seenSkus.has(sku)) {
-      errors.push(`Trùng mã SKU "${sku}" trong file (đã xuất hiện ở dòng ${seenSkus.get(sku)})`);
     } else {
-      seenSkus.set(sku, rowIndex);
+      const uniquenessKey = lotCode ? `${sku}::${lotCode}` : sku;
+      if (seenEntries.has(uniquenessKey)) {
+        const firstRow = seenEntries.get(uniquenessKey);
+        errors.push(
+          lotCode
+            ? `Trùng mã SKU "${sku}" và mã lô "${lotCode}" trong file (đã xuất hiện ở dòng ${firstRow})`
+            : `Trùng mã SKU "${sku}" trong file (đã xuất hiện ở dòng ${firstRow})`
+        );
+      } else {
+        seenEntries.set(uniquenessKey, rowIndex);
+      }
     }
 
     if (!name) {
@@ -689,14 +711,20 @@ export function mapProductImportRows(
         )
       : undefined;
 
-    const lotCode = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.lot_code)).toUpperCase();
-    const shadeTone = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.shade_tone));
+    const rawQtyField = pickField(lookup, PRODUCT_FIELD_ALIASES.qty);
+    const hasRawQty = !isBlankValue(rawQtyField);
     const qty = readOptionalValidatedNumber(
       lookup,
       PRODUCT_FIELD_ALIASES.qty,
       { integer: true, errorMessage: 'Số lượng tồn không hợp lệ (phải >= 0)' },
       errors
     );
+
+    if (lotCode && !hasRawQty) {
+      errors.push(`Mã lô "${lotCode}" thiếu số lượng tồn (Số lượng)`);
+    } else if (!lotCode && hasRawQty) {
+      errors.push('Có số lượng tồn nhưng thiếu mã lô (Mã lô)');
+    }
 
     const imageUrl = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.image_url));
     const externalRefId = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.external_ref_id));

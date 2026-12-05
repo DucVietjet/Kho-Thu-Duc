@@ -8,6 +8,7 @@ import {
   groupPdfTextItemsIntoRows,
   mapCustomerImportRows,
   mapProductImportRows,
+  normalizeVietnamPhone,
   parsePdfTableRows,
   parseSpreadsheetRows,
   type PdfTextItemLike,
@@ -105,6 +106,26 @@ describe('parseSpreadsheetRows', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]['Tên khách hàng']).toBe('KTS Hoàng Tuấn');
     expect(rows[0]['Địa chỉ']).toBe('45 Thảo Điền, Thủ Đức');
+  });
+
+  it('preserves leading zeroes on landline and mobile phone numbers in CSV', async () => {
+    const csv = [
+      'Tên khách hàng,Số điện thoại,Địa chỉ,Loại khách',
+      'Công ty An Phát,02838991234,210 Phạm Văn Đồng,Dự án',
+      'Anh Minh,0909888777,88 Đường 12,Thầu',
+    ].join('\n');
+    const encoded = new TextEncoder().encode(csv);
+    const rows = await parseSpreadsheetRows(encoded.buffer);
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0]['Số điện thoại']).toBe('02838991234');
+    expect(rows[1]['Số điện thoại']).toBe('0909888777');
+
+    const preview = mapCustomerImportRows(rows, new Set());
+    expect(preview.summary.errorCount).toBe(0);
+    expect(preview.validRows[0].phone).toBe('02838991234');
+    expect(preview.validRows[1].phone).toBe('0909888777');
+    expect(normalizeVietnamPhone('2838991234')).toBe('02838991234');
   });
 });
 
@@ -253,6 +274,69 @@ describe('mapProductImportRows', () => {
     expect(result.validRows).toHaveLength(1);
     expect(result.validRows[0].sku).toBe('G3060-VM01');
   });
+
+  it('allows multiple distinct lots for the same SKU while rejecting duplicate (sku, lot_code) and partial lot rows', () => {
+    const rawRows: RawRow[] = [
+      {
+        'Mã SKU': 'G3060-VM01',
+        'Tên gạch': 'Gạch Vân Mây 30x60',
+        'Giá lẻ': 265000,
+        'Mã lô': 'LOT-26A1',
+        'Số lượng': 50,
+      },
+      {
+        'Mã SKU': 'G3060-VM01',
+        'Tên gạch': 'Gạch Vân Mây 30x60',
+        'Giá lẻ': 265000,
+        'Mã lô': 'LOT-26B4',
+        'Số lượng': 18,
+      },
+      {
+        'Mã SKU': 'G3060-VM01',
+        'Tên gạch': 'Gạch Vân Mây 30x60',
+        'Giá lẻ': 265000,
+        'Mã lô': 'lot-26a1',
+        'Số lượng': 10,
+      },
+      {
+        'Mã SKU': 'G6060-DA02',
+        'Tên gạch': 'Gạch Vân Đá 60x60',
+        'Giá lẻ': 340000,
+        'Mã lô': 'LOT-26C2',
+      },
+      {
+        'Mã SKU': 'G4080-GO03',
+        'Tên gạch': 'Gạch Giả Gỗ 40x80',
+        'Giá lẻ': 385000,
+        'Số lượng': 25,
+      },
+    ];
+
+    const result = mapProductImportRows(rawRows, new Set(['G3060-VM01']), false);
+
+    expect(result.summary).toEqual({
+      total: 5,
+      createCount: 0,
+      updateCount: 2,
+      errorCount: 3,
+    });
+    expect(result.rows[0].status).toBe('update');
+    expect(result.rows[0].data.lot_code).toBe('LOT-26A1');
+    expect(result.rows[0].data.qty).toBe(50);
+
+    expect(result.rows[1].status).toBe('update');
+    expect(result.rows[1].data.lot_code).toBe('LOT-26B4');
+    expect(result.rows[1].data.qty).toBe(18);
+
+    expect(result.rows[2].status).toBe('error');
+    expect(result.rows[2].errors.join(' ')).toMatch(/trùng/i);
+
+    expect(result.rows[3].status).toBe('error');
+    expect(result.rows[3].errors.join(' ')).toMatch(/số lượng/i);
+
+    expect(result.rows[4].status).toBe('error');
+    expect(result.rows[4].errors.join(' ')).toMatch(/mã lô/i);
+  });
 });
 
 describe('mapCustomerImportRows', () => {
@@ -376,6 +460,24 @@ describe('PDF table reconstruction and empty/scanned PDF handling', () => {
       ['Mã SKU', 'Tên gạch', 'Kích thước', 'Giá lẻ'],
       ['G3060-VM01', 'Gạch Vân Mây', '30x60', '265000'],
     ]);
+  });
+
+  it('joins tightly kerned PDF tokens (gap <= 1) without injecting spaces while preserving boundary spaces', () => {
+    const items: PdfTextItemLike[] = [
+      // Tightly kerned SKU: 'G3060' (40..75) + '-VM01' (75.4..105) -> gap = 0.4 <= 1
+      { str: 'G3060', transform: [1, 0, 0, 1, 40, 700], width: 35 },
+      { str: '-VM01', transform: [1, 0, 0, 1, 75.4, 700], width: 30 },
+      // Boundary trailing whitespace at zero gap: 'Gạch ' (140..170) + 'Vân Mây' (170..220) -> gap = 0, keeps single space
+      { str: 'Gạch ', transform: [1, 0, 0, 1, 140, 700], width: 30 },
+      { str: 'Vân Mây', transform: [1, 0, 0, 1, 170, 700], width: 50 },
+      // Tightly kerned price: '265' (400..420) + '.000' (420..442) -> gap = 0 <= 1
+      { str: '265', transform: [1, 0, 0, 1, 400, 700], width: 20 },
+      { str: '.000', transform: [1, 0, 0, 1, 420, 700], width: 22 },
+    ];
+
+    const grouped = groupPdfTextItemsIntoRows(items);
+
+    expect(grouped).toEqual([['G3060-VM01', 'Gạch Vân Mây', '265.000']]);
   });
 
   it('extracts RawRow[] from multi-page PDF items and aligns missing middle cells by X position', () => {
