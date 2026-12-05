@@ -147,13 +147,10 @@ export default function ManagerReportWorkspace({
   return (
     <div className="space-y-6">
       {/* Bộ lọc dành riêng cho Trưởng chi nhánh */}
-      <div className="bg-slate-900 text-white rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-md">
+      <div className="bg-slate-900 text-white rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 text-amber-400 text-xs font-bold uppercase tracking-wider">
-            <BarChart3 className="w-4 h-4" />
-            <span>Báo cáo Điều hành — Dành riêng Trưởng Chi nhánh</span>
-          </div>
-          <h2 className="text-xl font-bold mt-1">Doanh số, Dòng tiền & Lợi nhuận Chi nhánh</h2>
+          <h2 className="text-lg font-bold">Báo cáo Doanh số, Dòng tiền & Lợi nhuận</h2>
+          <p className="text-xs text-slate-300 mt-0.5">Dữ liệu tổng hợp theo tháng, năm và từng nhân viên kinh doanh</p>
         </div>
 
         <div className="flex flex-wrap gap-2.5">
@@ -194,60 +191,60 @@ export default function ManagerReportWorkspace({
 
       {/* 4 Thẻ KPI chính */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
-          <div className="text-xs font-medium text-slate-500">Doanh số Tổng (Lên đơn)</div>
-          <div className="text-2xl font-bold text-slate-900 mt-1">{formatVND(metrics.bookedSales)}</div>
-          <div className="text-xs text-slate-500 mt-1">Tổng giá trị đơn hàng đã xác nhận</div>
+        <div className="bg-white rounded-xl border border-slate-200 p-4">
+          <div className="text-xs font-medium text-slate-500">Doanh số Tổng</div>
+          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">{formatVND(metrics.bookedSales)}</div>
+          <div className="text-xs text-slate-500 mt-1">Tổng đơn hàng đã xác nhận</div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+        <div className="bg-white rounded-xl border border-slate-200 p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-500">Doanh số Đã đạt (Đã giao)</span>
-            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+            <span className="text-xs font-medium text-slate-500">Doanh số Đã đạt</span>
+            <span className="text-xs font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
               {metrics.targetPct}% KPI
             </span>
           </div>
-          <div className="text-2xl font-bold text-emerald-700 mt-1">{formatVND(metrics.realizedSales)}</div>
+          <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">{formatVND(metrics.realizedSales)}</div>
           <div className="text-xs text-slate-500 mt-1">Chỉ tiêu: {formatVND(metrics.targetSales)}</div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+        <div className="bg-white rounded-xl border border-slate-200 p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-500">Dòng tiền Thuần (Cashflow)</span>
-            <Wallet className="w-4 h-4 text-blue-600" />
+            <span className="text-xs font-medium text-slate-500">Dòng tiền Thuần</span>
+            <Wallet className="w-4 h-4 text-slate-500" aria-hidden="true" />
           </div>
-          <div className="text-2xl font-bold text-blue-700 mt-1">{formatVND(metrics.netCashflow)}</div>
+          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">{formatVND(metrics.netCashflow)}</div>
           <div className="text-xs text-slate-500 mt-1">
-            Thu: {formatVND(metrics.cashIn)} • Chi: {formatVND(metrics.cashOut)}
+            Thu {formatVND(metrics.cashIn)} / Chi {formatVND(metrics.cashOut)}
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+        <div className="bg-white rounded-xl border border-slate-200 p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-500">Lợi nhuận Ròng (P&L)</span>
-            <TrendingUp className="w-4 h-4 text-amber-600" />
+            <span className="text-xs font-medium text-slate-500">Lợi nhuận Ròng</span>
+            <TrendingUp className="w-4 h-4 text-emerald-600" aria-hidden="true" />
           </div>
-          <div className="text-2xl font-bold text-slate-900 mt-1">{formatVND(metrics.netProfit)}</div>
+          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">{formatVND(metrics.netProfit)}</div>
           <div className="text-xs text-slate-500 mt-1">
-            +20% hoàn: {formatVND(metrics.returnProfit20)} | -Vỡ: {formatVND(metrics.breakageExpense)}
+            Hoàn 20%: +{formatVND(metrics.returnProfit20)} / Bể vỡ: -{formatVND(metrics.breakageExpense)}
           </div>
         </div>
       </div>
 
       {/* Bảng Doanh số theo từng NVKD & Bảng Dòng tiền */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="lg:col-span-6 bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="p-4 border-b border-slate-200 flex items-center gap-2">
-            <Users className="w-5 h-5 text-amber-600" />
-            <h3 className="font-bold text-slate-900">Doanh số Tổng & Đã đạt theo từng NVKD</h3>
+            <Users className="w-4 h-4 text-slate-700" aria-hidden="true" />
+            <h3 className="font-bold text-sm text-slate-900">Doanh số theo từng nhân viên</h3>
           </div>
           <table className="w-full text-sm text-left">
-            <thead className="bg-slate-50 text-xs text-slate-600 uppercase">
+            <thead className="bg-slate-50 text-xs text-slate-600">
               <tr>
-                <th className="px-4 py-3">Nhân viên KD</th>
-                <th className="px-4 py-3 text-right">DS Tổng</th>
-                <th className="px-4 py-3 text-right">DS Đã đạt</th>
-                <th className="px-4 py-3 text-right">% KPI</th>
+                <th className="px-4 py-2.5">Nhân viên</th>
+                <th className="px-4 py-2.5 text-right">Doanh số tổng</th>
+                <th className="px-4 py-2.5 text-right">Đã đạt</th>
+                <th className="px-4 py-2.5 text-right">KPI</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -285,7 +282,7 @@ export default function ManagerReportWorkspace({
                 <div>
                   <div className="font-medium text-slate-800">{cf.note}</div>
                   <div className="text-xs text-slate-500">
-                    {cf.tx_date} • {cf.payment_method === 'cash' ? 'Tiền mặt' : 'Chuyển khoản'}
+                    {cf.tx_date} ({cf.payment_method === 'cash' ? 'Tiền mặt' : 'Chuyển khoản'})
                   </div>
                 </div>
                 <span

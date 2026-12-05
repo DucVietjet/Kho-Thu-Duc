@@ -73,8 +73,8 @@ export default function DriverPodWorkspace({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2">
-                      <span className="font-bold text-slate-900">{ord.order_code}</span>
-                      <span className="text-sm font-medium text-slate-700">• {ord.customer_name}</span>
+                      <span className="font-bold font-mono text-slate-900">{ord.order_code}</span>
+                      <span className="text-sm font-medium text-slate-700">{ord.customer_name}</span>
                     </div>
                     <div className="flex flex-wrap gap-3 text-xs text-slate-600">
                       <span className="inline-flex items-center gap-1">

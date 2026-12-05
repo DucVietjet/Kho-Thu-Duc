@@ -205,16 +205,16 @@ export default function SalesOrderWorkspace({
     <div className="space-y-6">
       {/* Khu vực AI đọc tin nhắn Zalo + Form lên đơn */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Cột trái: AI Zalo Parser */}
-        <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4">
+        {/* Cột trái: Tạo nhanh từ Zalo */}
+        <div className="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <div className="p-2 rounded-lg bg-amber-100 text-amber-700">
-                <Sparkles className="w-5 h-5" />
+              <div className="p-2 rounded-lg bg-slate-100 text-slate-700">
+                <Sparkles className="w-4 h-4" aria-hidden="true" />
               </div>
               <div>
-                <h2 className="font-bold text-slate-900">Tạo nhanh từ tin nhắn Zalo</h2>
-                <p className="text-xs text-slate-500">Dán tin nhắn khách/thầu để tự động điền vào form</p>
+                <h2 className="font-bold text-sm text-slate-900">Tạo nhanh từ tin nhắn Zalo</h2>
+                <p className="text-xs text-slate-500">Dán tin nhắn khách để tự động điền đơn</p>
               </div>
             </div>
           </div>
@@ -298,16 +298,16 @@ export default function SalesOrderWorkspace({
         {/* Cột phải: Form Lên Đơn Hàng */}
         <form
           onSubmit={handleSubmitOrder}
-          className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4"
+          className="lg:col-span-7 bg-white rounded-xl border border-slate-200 p-5 space-y-4"
         >
           <div className="flex items-center justify-between">
-            <h2 className="font-bold text-slate-900 flex items-center gap-2">
-              <Plus className="w-5 h-5 text-amber-600" />
-              Lên Đơn Hàng Mới (Chuyển Thủ Kho)
+            <h2 className="font-bold text-sm text-slate-900 flex items-center gap-2">
+              <Plus className="w-4 h-4 text-slate-700" aria-hidden="true" />
+              Lên đơn hàng mới
             </h2>
             {orderSource === 'zalo_ai' && (
-              <span className="text-xs px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 font-medium">
-                Nguồn: AI Zalo
+              <span className="text-xs px-2.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
+                Từ tin nhắn Zalo
               </span>
             )}
           </div>
@@ -398,21 +398,21 @@ export default function SalesOrderWorkspace({
               />
             </div>
             <div className="bg-slate-50 rounded-xl p-2.5 border border-slate-200 flex flex-col justify-center">
-              <span className="text-xs text-slate-500">Tổng tiền / Trọng lượng</span>
-              <span className="text-sm font-bold text-slate-900">
+              <span className="text-xs text-slate-500">Thành tiền và trọng lượng</span>
+              <span className="text-sm font-bold font-mono tabular-nums text-slate-900">
                 {selectedProduct ? formatVND(qtyBoxes * selectedProduct.retail_price) : '0đ'}
               </span>
-              <span className="text-xs text-slate-500">
-                {selectedProduct ? `${(qtyBoxes * selectedProduct.sqm_per_box).toFixed(2)} m² • ${qtyBoxes * selectedProduct.weight_kg_per_box} kg` : ''}
+              <span className="text-xs font-mono tabular-nums text-slate-500">
+                {selectedProduct ? `${(qtyBoxes * selectedProduct.sqm_per_box).toFixed(2)} m² / ${qtyBoxes * selectedProduct.weight_kg_per_box} kg` : ''}
               </span>
             </div>
           </div>
 
           <button
             type="submit"
-            className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-sm transition cursor-pointer shadow-sm"
+            className="w-full min-h-[44px] py-2.5 rounded-lg bg-[#059669] hover:bg-emerald-700 text-white font-semibold text-sm transition-colors duration-150 cursor-pointer"
           >
-            Xác nhận Lên đơn & Gửi Thủ kho xuất hàng
+            Tạo đơn hàng
           </button>
         </form>
       </div>

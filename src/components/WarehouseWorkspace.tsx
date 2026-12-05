@@ -177,13 +177,13 @@ export default function WarehouseWorkspace({
                   >
                     <div className="space-y-1">
                       <div className="flex items-center gap-2">
-                        <span className="font-bold text-slate-900">{ord.order_code}</span>
-                        <span className="text-xs text-slate-600">• {ord.customer_name}</span>
+                        <span className="font-bold font-mono text-slate-900">{ord.order_code}</span>
+                        <span className="text-xs text-slate-700">{ord.customer_name}</span>
                         <span className="text-xs text-slate-400">({ord.sales_name})</span>
                       </div>
                       <div className="text-xs text-slate-600">
-                        Giao tới: {ord.delivery_address} • Tải trọng:{' '}
-                        <strong>{ord.total_weight_kg} kg</strong>
+                        Giao tới: {ord.delivery_address} (Tải trọng:{' '}
+                        <strong className="font-mono tabular-nums">{ord.total_weight_kg} kg</strong>)
                       </div>
                       <div className="flex flex-wrap gap-2 pt-1">
                         {ord.items.map((item) => {
@@ -247,9 +247,9 @@ export default function WarehouseWorkspace({
 
           <div className="overflow-x-auto">
             <table className="w-full text-sm text-left">
-              <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
+              <thead className="bg-slate-50 text-slate-600 text-xs">
                 <tr>
-                  <th className="px-4 py-2.5">Mã SKU & Tên gạch</th>
+                  <th className="px-4 py-2.5">Mã SKU và tên gạch</th>
                   <th className="px-4 py-2.5">Lô / Tone</th>
                   <th className="px-4 py-2.5 text-right">Thực tế</th>
                   <th className="px-4 py-2.5 text-right">Đã giữ</th>
