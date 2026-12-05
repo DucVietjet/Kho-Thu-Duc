@@ -404,6 +404,25 @@ RETURNS UUID AS $$
   WHERE id = auth.uid() AND is_active = true;
 $$ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public;
 
+-- Trigger bảo vệ customers.debt_balance khỏi chỉnh sửa trực tiếp qua RLS
+CREATE OR REPLACE FUNCTION public.guard_customer_debt_balance()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF NEW.debt_balance IS DISTINCT FROM OLD.debt_balance THEN
+    IF current_setting('app.allow_debt_mutation', true) IS DISTINCT FROM '1'
+       AND public.current_user_role() IS DISTINCT FROM 'branch_manager' THEN
+      RAISE EXCEPTION 'Không được sửa trực tiếp công nợ khách hàng; vui lòng thao tác qua RPC xuất kho, thu nợ hoặc hoàn hàng';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+DROP TRIGGER IF EXISTS trg_guard_customer_debt_balance ON public.customers;
+CREATE TRIGGER trg_guard_customer_debt_balance
+  BEFORE UPDATE ON public.customers
+  FOR EACH ROW EXECUTE FUNCTION public.guard_customer_debt_balance();
+
 -- ============================================================================
 -- 17. STORED PROCEDURES (ATOMIC TRANSACTIONS) - CHỐNG LỆCH KHO & TÀI CHÍNH
 -- ============================================================================
@@ -806,9 +825,11 @@ BEGIN
 
   v_unpaid := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
   IF v_order.customer_id IS NOT NULL AND v_unpaid > 0 THEN
+    PERFORM set_config('app.allow_debt_mutation', '1', true);
     UPDATE public.customers
     SET debt_balance = COALESCE(debt_balance, 0) + v_unpaid
     WHERE id = v_order.customer_id;
+    PERFORM set_config('app.allow_debt_mutation', '0', true);
   END IF;
 
   INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
@@ -1000,9 +1021,11 @@ BEGIN
 
   IF v_cod > 0 THEN
     IF v_order.customer_id IS NOT NULL THEN
+      PERFORM set_config('app.allow_debt_mutation', '1', true);
       UPDATE public.customers
       SET debt_balance = GREATEST(0, COALESCE(debt_balance, 0) - v_cod)
       WHERE id = v_order.customer_id;
+      PERFORM set_config('app.allow_debt_mutation', '0', true);
     END IF;
 
     INSERT INTO public.cashflow_transactions (
@@ -1136,8 +1159,13 @@ BEGIN
   END IF;
 
   IF v_req.request_type = 'breakage_replace' THEN
-    IF v_lot.qty_on_hand < v_req.qty_boxes THEN
-      RAISE EXCEPTION 'Không đủ tồn kho lô gạch để xuất bù bể vỡ';
+    IF v_order.status::text = 'cancelled' THEN
+      RAISE EXCEPTION 'Không thể xuất bù bể vỡ cho đơn hàng đã hủy';
+    END IF;
+
+    IF (v_lot.qty_on_hand - v_lot.qty_reserved) < v_req.qty_boxes THEN
+      RAISE EXCEPTION 'Tồn kho khả dụng lô % chỉ còn % thùng (đang giữ %), không đủ xuất bù bể vỡ % thùng',
+        v_lot.lot_code, GREATEST(0, v_lot.qty_on_hand - v_lot.qty_reserved), v_lot.qty_reserved, v_req.qty_boxes;
     END IF;
 
     SELECT COALESCE(cost_price, 0) INTO v_cost_price
@@ -1192,6 +1220,10 @@ BEGIN
     );
 
   ELSIF v_req.request_type = 'return_80' THEN
+    IF v_order.status::text NOT IN ('dispatched', 'in_transit', 'delivered') THEN
+      RAISE EXCEPTION 'Chỉ xử lý hoàn hàng 80%% cho đơn hàng đã xuất kho hoặc đã giao (trạng thái hiện tại: %)', v_order.status;
+    END IF;
+
     v_unit_price := COALESCE(NULLIF(v_req.unit_price, 0), 0);
     IF v_unit_price = 0 THEN
       SELECT oi.unit_price INTO v_unit_price
@@ -1255,9 +1287,11 @@ BEGIN
       v_debt_credit := LEAST(v_debt, v_refund_80);
 
       IF v_debt_credit > 0 THEN
+        PERFORM set_config('app.allow_debt_mutation', '1', true);
         UPDATE public.customers
         SET debt_balance = GREATEST(0, COALESCE(debt_balance, 0) - v_debt_credit)
         WHERE id = v_order.customer_id;
+        PERFORM set_config('app.allow_debt_mutation', '0', true);
       END IF;
     ELSE
       v_debt := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
@@ -1323,6 +1357,7 @@ CREATE OR REPLACE FUNCTION public.record_breakage_and_replace(
 RETURNS VOID AS $$
 DECLARE
   v_actor RECORD;
+  v_order RECORD;
   v_lot RECORD;
   v_cost_price NUMERIC(15, 2) := 0;
   v_expense_amount NUMERIC(15, 2) := 0;
@@ -1339,6 +1374,21 @@ BEGIN
     RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới có quyền xử lý bể vỡ trực tiếp';
   END IF;
 
+  IF p_order_id IS NOT NULL THEN
+    SELECT * INTO v_order
+    FROM public.orders
+    WHERE id = p_order_id AND branch_id = p_branch_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Không tìm thấy đơn hàng liên quan';
+    END IF;
+
+    IF v_order.status::text = 'cancelled' THEN
+      RAISE EXCEPTION 'Không thể xuất bù bể vỡ cho đơn hàng đã hủy';
+    END IF;
+  END IF;
+
   SELECT COALESCE(cost_price, 0) INTO v_cost_price
   FROM public.product_costs
   WHERE product_id = p_product_id;
@@ -1350,8 +1400,13 @@ BEGIN
   WHERE id = p_lot_id AND branch_id = p_branch_id AND product_id = p_product_id
   FOR UPDATE;
 
-  IF NOT FOUND OR v_lot.qty_on_hand < p_qty_boxes THEN
-    RAISE EXCEPTION 'Không đủ tồn kho lô gạch để xuất bù bể vỡ';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy lô gạch liên quan';
+  END IF;
+
+  IF (v_lot.qty_on_hand - v_lot.qty_reserved) < p_qty_boxes THEN
+    RAISE EXCEPTION 'Tồn kho khả dụng lô % chỉ còn % thùng (đang giữ %), không đủ xuất bù bể vỡ % thùng',
+      v_lot.lot_code, GREATEST(0, v_lot.qty_on_hand - v_lot.qty_reserved), v_lot.qty_reserved, p_qty_boxes;
   END IF;
 
   UPDATE public.tile_lots
@@ -1413,6 +1468,10 @@ BEGIN
     RAISE EXCEPTION 'Không tìm thấy đơn hàng';
   END IF;
 
+  IF v_order.status::text NOT IN ('dispatched', 'in_transit', 'delivered') THEN
+    RAISE EXCEPTION 'Chỉ xử lý hoàn hàng 80%% cho đơn hàng đã xuất kho hoặc đã giao (trạng thái hiện tại: %)', v_order.status;
+  END IF;
+
   PERFORM 1
   FROM public.tile_lots
   WHERE id = p_lot_id AND branch_id = p_branch_id AND product_id = p_product_id
@@ -1446,9 +1505,11 @@ BEGIN
     v_debt_credit := LEAST(v_debt, v_refund_80);
 
     IF v_debt_credit > 0 THEN
+      PERFORM set_config('app.allow_debt_mutation', '1', true);
       UPDATE public.customers
       SET debt_balance = GREATEST(0, COALESCE(debt_balance, 0) - v_debt_credit)
       WHERE id = v_order.customer_id;
+      PERFORM set_config('app.allow_debt_mutation', '0', true);
     END IF;
   ELSE
     v_debt := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
@@ -1539,8 +1600,16 @@ BEGIN
       RAISE EXCEPTION 'Không tìm thấy đơn hàng thuộc chi nhánh';
     END IF;
 
+    IF v_order.status::text NOT IN ('dispatched', 'in_transit', 'delivered') THEN
+      RAISE EXCEPTION 'Chỉ thu công nợ cho đơn hàng đã xuất kho hoặc đã giao (trạng thái hiện tại: %)', v_order.status;
+    END IF;
+
     IF v_actor.role = 'sales' AND v_order.sales_id IS DISTINCT FROM p_actor_id THEN
       RAISE EXCEPTION 'NVKD chỉ được thu nợ các đơn hàng do mình phụ trách';
+    END IF;
+
+    IF p_customer_id IS NOT NULL AND (v_order.customer_id IS NULL OR p_customer_id IS DISTINCT FROM v_order.customer_id) THEN
+      RAISE EXCEPTION 'Khách hàng truyền vào không khớp với khách hàng của đơn hàng';
     END IF;
 
     v_remaining := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
@@ -1579,9 +1648,11 @@ BEGIN
       RAISE EXCEPTION 'Số tiền thu (%) vượt quá dư nợ khách hàng (%)', p_amount, COALESCE(v_customer.debt_balance, 0);
     END IF;
 
+    PERFORM set_config('app.allow_debt_mutation', '1', true);
     UPDATE public.customers
     SET debt_balance = GREATEST(0, COALESCE(debt_balance, 0) - p_amount)
     WHERE id = v_customer_id;
+    PERFORM set_config('app.allow_debt_mutation', '0', true);
   END IF;
 
   INSERT INTO public.cashflow_transactions (
@@ -1925,6 +1996,10 @@ DROP POLICY IF EXISTS "Sales & Manager manage order_items" ON order_items;
 DROP POLICY IF EXISTS "Warehouse & Driver read order_items" ON order_items;
 DROP POLICY IF EXISTS "Manager manages branch order_items" ON order_items;
 DROP POLICY IF EXISTS "Sales manages own order_items" ON order_items;
+DROP POLICY IF EXISTS "Sales reads own order_items" ON order_items;
+DROP POLICY IF EXISTS "Sales inserts pre-export order_items" ON order_items;
+DROP POLICY IF EXISTS "Sales updates pre-export order_items" ON order_items;
+DROP POLICY IF EXISTS "Sales deletes pre-export order_items" ON order_items;
 DROP POLICY IF EXISTS "Warehouse reads branch order_items" ON order_items;
 DROP POLICY IF EXISTS "Driver reads assigned order_items" ON order_items;
 
@@ -1936,6 +2011,7 @@ DROP POLICY IF EXISTS "Driver & Manager manage PODs" ON delivery_pods;
 DROP POLICY IF EXISTS "Sales & Warehouse read PODs" ON delivery_pods;
 DROP POLICY IF EXISTS "Manager manages branch PODs" ON delivery_pods;
 DROP POLICY IF EXISTS "Driver manages assigned PODs" ON delivery_pods;
+DROP POLICY IF EXISTS "Driver reads assigned PODs" ON delivery_pods;
 DROP POLICY IF EXISTS "Sales reads own order PODs" ON delivery_pods;
 DROP POLICY IF EXISTS "Warehouse reads branch PODs" ON delivery_pods;
 
@@ -2045,6 +2121,7 @@ CREATE POLICY "Sales inserts own branch customers"
     public.current_user_role() = 'sales'
     AND branch_id = public.current_user_branch_id()
     AND (assigned_sales_id IS NULL OR assigned_sales_id = auth.uid())
+    AND debt_balance = 0
   );
 
 CREATE POLICY "Sales updates own branch customers"
@@ -2127,8 +2204,8 @@ CREATE POLICY "Manager manages branch order_items"
     )
   );
 
-CREATE POLICY "Sales manages own order_items"
-  ON order_items FOR ALL TO authenticated
+CREATE POLICY "Sales reads own order_items"
+  ON order_items FOR SELECT TO authenticated
   USING (
     public.current_user_role() = 'sales'
     AND EXISTS (
@@ -2136,6 +2213,32 @@ CREATE POLICY "Sales manages own order_items"
       WHERE o.id = order_items.order_id
         AND o.branch_id = public.current_user_branch_id()
         AND o.sales_id = auth.uid()
+    )
+  );
+
+CREATE POLICY "Sales inserts pre-export order_items"
+  ON order_items FOR INSERT TO authenticated
+  WITH CHECK (
+    public.current_user_role() = 'sales'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_items.order_id
+        AND o.branch_id = public.current_user_branch_id()
+        AND o.sales_id = auth.uid()
+        AND o.status::text IN ('draft_ai', 'pending_warehouse')
+    )
+  );
+
+CREATE POLICY "Sales updates pre-export order_items"
+  ON order_items FOR UPDATE TO authenticated
+  USING (
+    public.current_user_role() = 'sales'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_items.order_id
+        AND o.branch_id = public.current_user_branch_id()
+        AND o.sales_id = auth.uid()
+        AND o.status::text IN ('draft_ai', 'pending_warehouse')
     )
   )
   WITH CHECK (
@@ -2145,6 +2248,20 @@ CREATE POLICY "Sales manages own order_items"
       WHERE o.id = order_items.order_id
         AND o.branch_id = public.current_user_branch_id()
         AND o.sales_id = auth.uid()
+        AND o.status::text IN ('draft_ai', 'pending_warehouse')
+    )
+  );
+
+CREATE POLICY "Sales deletes pre-export order_items"
+  ON order_items FOR DELETE TO authenticated
+  USING (
+    public.current_user_role() = 'sales'
+    AND EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_items.order_id
+        AND o.branch_id = public.current_user_branch_id()
+        AND o.sales_id = auth.uid()
+        AND o.status::text IN ('draft_ai', 'pending_warehouse')
     )
   );
 
@@ -2206,20 +2323,10 @@ CREATE POLICY "Manager manages branch PODs"
     )
   );
 
-CREATE POLICY "Driver manages assigned PODs"
-  ON delivery_pods FOR ALL TO authenticated
+CREATE POLICY "Driver reads assigned PODs"
+  ON delivery_pods FOR SELECT TO authenticated
   USING (
     public.current_user_role() = 'driver'
-    AND EXISTS (
-      SELECT 1 FROM public.orders o
-      WHERE o.id = delivery_pods.order_id
-        AND o.branch_id = public.current_user_branch_id()
-        AND o.driver_id = auth.uid()
-    )
-  )
-  WITH CHECK (
-    public.current_user_role() = 'driver'
-    AND driver_id = auth.uid()
     AND EXISTS (
       SELECT 1 FROM public.orders o
       WHERE o.id = delivery_pods.order_id
@@ -2351,16 +2458,16 @@ CREATE POLICY "Owners and managers update or delete branch images"
   ON storage.objects FOR UPDATE TO authenticated
   USING (
     bucket_id IN ('pod-images', 'breakage-images')
-    AND (owner = auth.uid() OR public.current_user_role() = 'branch_manager')
+    AND (owner_id = auth.uid()::text OR public.current_user_role() = 'branch_manager')
   )
   WITH CHECK (
     bucket_id IN ('pod-images', 'breakage-images')
-    AND (owner = auth.uid() OR public.current_user_role() = 'branch_manager')
+    AND (owner_id = auth.uid()::text OR public.current_user_role() = 'branch_manager')
   );
 
 CREATE POLICY "Owners and managers delete branch images"
   ON storage.objects FOR DELETE TO authenticated
   USING (
     bucket_id IN ('pod-images', 'breakage-images')
-    AND (owner = auth.uid() OR public.current_user_role() = 'branch_manager')
+    AND (owner_id = auth.uid()::text OR public.current_user_role() = 'branch_manager')
   );
