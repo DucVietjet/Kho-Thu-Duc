@@ -151,6 +151,23 @@ export interface BulkImportTileLotRowInput {
   qty: number;
 }
 
+export interface AddOrderAddonItemInput {
+  orderId: string;
+  productId: string;
+  lotId: string;
+  qtyBoxes: number;
+  actorId?: string | null;
+}
+
+export interface WarehouseStocktakeAdjustInput {
+  branchId: string;
+  lotId: string;
+  actualQty: number;
+  isBreakage: boolean;
+  actorId: string;
+  reason?: string | null;
+}
+
 interface SupabaseErrorLike {
   message?: string;
   details?: string | null;
@@ -1217,7 +1234,8 @@ export async function bulkImportTileLotsRpc(
   mode: 'add' | 'overwrite',
   rows: BulkImportTileLotRowInput[],
   actorId: string,
-  note?: string | null
+  note?: string | null,
+  txType?: 'import_purchase' | 'import_transfer'
 ): Promise<number> {
   if (!rows || rows.length === 0) {
     throw new Error('Danh sách lô gạch cần nhập đang trống.');
@@ -1236,10 +1254,56 @@ export async function bulkImportTileLotsRpc(
     })),
     p_actor_id: actorId,
     p_note: note?.trim() || null,
+    p_tx_type: txType ?? null,
   });
 
   throwIfError(error, 'Không thể nhập tồn kho lô gạch');
   return Number(data ?? 0);
+}
+
+/**
+ * Bổ sung sản phẩm mua thêm vào đơn hàng nguyên tử qua RPC add_order_addon_item.
+ */
+export async function addOrderAddonItemRpc(input: AddOrderAddonItemInput): Promise<void> {
+  const qtyBoxes = Math.trunc(Number(input.qtyBoxes));
+  if (!Number.isFinite(qtyBoxes) || qtyBoxes <= 0) {
+    throw new Error('Số lượng thùng mua thêm phải lớn hơn 0.');
+  }
+
+  const supabase = createClient();
+  const { error } = await supabase.rpc('add_order_addon_item', {
+    p_order_id: input.orderId,
+    p_product_id: input.productId,
+    p_lot_id: input.lotId,
+    p_qty_boxes: qtyBoxes,
+    p_actor_id: input.actorId ?? null,
+  });
+
+  throwIfError(error, 'Không thể bổ sung gạch vào đơn hàng');
+}
+
+/**
+ * Kiểm kê điều chỉnh tồn lô (hỗ trợ ghi nhận hao hụt bể vỡ tại kho và hạch toán giá vốn qua RPC).
+ */
+export async function warehouseStocktakeAdjustRpc(
+  input: WarehouseStocktakeAdjustInput
+): Promise<void> {
+  const actualQty = Math.trunc(Number(input.actualQty));
+  if (!Number.isFinite(actualQty) || actualQty < 0) {
+    throw new Error('Số lượng kiểm kê thực tế không được âm.');
+  }
+
+  const supabase = createClient();
+  const { error } = await supabase.rpc('warehouse_stocktake_adjust', {
+    p_branch_id: input.branchId,
+    p_lot_id: input.lotId,
+    p_actual_qty: actualQty,
+    p_is_breakage: Boolean(input.isBreakage),
+    p_actor_id: input.actorId,
+    p_reason: input.reason?.trim() || 'Kiểm kê thực tế',
+  });
+
+  throwIfError(error, 'Không thể cập nhật kiểm kê tồn kho lô');
 }
 
 async function uploadImageToBucket(

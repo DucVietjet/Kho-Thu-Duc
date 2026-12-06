@@ -104,6 +104,7 @@ interface SalesOrderWorkspaceProps {
   onOpenQrScanner?: () => void;
   onOpenImportModal?: () => void;
   qrSelection?: { productId: string; lotId: string; seq: number } | null;
+  onQrSelectionConsumed?: () => void;
 }
 
 interface OrderLineDraft {
@@ -205,6 +206,7 @@ export default function SalesOrderWorkspace({
   onOpenQrScanner,
   onOpenImportModal,
   qrSelection,
+  onQrSelectionConsumed,
 }: SalesOrderWorkspaceProps) {
   const [zaloText, setZaloText] = useState('');
   const [parsing, setParsing] = useState(false);
@@ -252,6 +254,12 @@ export default function SalesOrderWorkspace({
       ];
     });
   }
+
+  useEffect(() => {
+    if (qrSelection) {
+      onQrSelectionConsumed?.();
+    }
+  }, [qrSelection, onQrSelectionConsumed]);
 
   const [depositAmount, setDepositAmount] = useState(0);
   const [depositPaymentMethod, setDepositPaymentMethod] =

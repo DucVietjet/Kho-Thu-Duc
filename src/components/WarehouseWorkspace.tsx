@@ -50,6 +50,7 @@ interface WarehouseWorkspaceProps {
   onOpenQrScanner?: () => void;
   onOpenQrLabel?: (product: TileProduct, lot: TileLot) => void;
   qrLotSelection?: { lotId: string; lotCode: string; seq: number } | null;
+  onQrLotSelectionConsumed?: () => void;
 }
 
 type WarehouseTab = 'export_queue' | 'stock_lots' | 'import_history';
@@ -314,6 +315,7 @@ export default function WarehouseWorkspace({
   onOpenQrScanner,
   onOpenQrLabel,
   qrLotSelection,
+  onQrLotSelectionConsumed,
 }: WarehouseWorkspaceProps) {
   const [subTab, setSubTab] = useState<WarehouseTab>('export_queue');
   const [searchQuery, setSearchQuery] = useState('');
@@ -326,6 +328,12 @@ export default function WarehouseWorkspace({
     setSearchQuery(qrLotSelection.lotCode);
     setOnlyLowStock(false);
   }
+
+  useEffect(() => {
+    if (qrLotSelection) {
+      onQrLotSelectionConsumed?.();
+    }
+  }, [qrLotSelection, onQrLotSelectionConsumed]);
 
   // Chỉ định tài xế theo từng đơn
   const [selectedDrivers, setSelectedDrivers] = useState<Record<string, string>>({});

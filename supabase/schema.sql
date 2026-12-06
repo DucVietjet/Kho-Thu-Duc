@@ -1766,12 +1766,14 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- H. Nhập hàng loạt tồn kho theo lô (chế độ 'add' nhập thêm hoặc 'overwrite' kiểm kê ghi đè)
+DROP FUNCTION IF EXISTS public.bulk_import_tile_lots(UUID, TEXT, JSONB, UUID, TEXT);
 CREATE OR REPLACE FUNCTION public.bulk_import_tile_lots(
   p_branch_id UUID,
   p_mode TEXT,
   p_rows JSONB,
   p_actor_id UUID,
-  p_note TEXT DEFAULT NULL
+  p_note TEXT DEFAULT NULL,
+  p_tx_type TEXT DEFAULT NULL
 )
 RETURNS INTEGER AS $$
 DECLARE
@@ -1784,6 +1786,7 @@ DECLARE
   v_lot RECORD;
   v_new_qty INTEGER;
   v_delta INTEGER;
+  v_add_tx_type TEXT;
   v_tx_type TEXT;
   v_count INTEGER := 0;
 BEGIN
@@ -1804,6 +1807,11 @@ BEGIN
 
   IF p_mode NOT IN ('add', 'overwrite') THEN
     RAISE EXCEPTION 'Chế độ nhập kho không hợp lệ (chỉ hỗ trợ add hoặc overwrite)';
+  END IF;
+
+  v_add_tx_type := COALESCE(NULLIF(TRIM(COALESCE(p_tx_type, '')), ''), 'import_purchase');
+  IF v_add_tx_type NOT IN ('import_purchase', 'import_transfer') THEN
+    RAISE EXCEPTION 'Loại giao dịch nhập kho không hợp lệ (chỉ hỗ trợ import_purchase hoặc import_transfer)';
   END IF;
 
   IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) = 0 THEN
@@ -1855,12 +1863,12 @@ BEGIN
       RETURNING * INTO v_lot;
 
       v_delta := v_qty;
-      v_tx_type := CASE WHEN p_mode = 'add' THEN 'import_purchase' ELSE 'stocktake_adjust' END;
+      v_tx_type := CASE WHEN p_mode = 'add' THEN v_add_tx_type ELSE 'stocktake_adjust' END;
     ELSE
       IF p_mode = 'add' THEN
         v_new_qty := v_lot.qty_on_hand + v_qty;
         v_delta := v_qty;
-        v_tx_type := 'import_purchase';
+        v_tx_type := v_add_tx_type;
       ELSE
         v_new_qty := v_qty;
         v_delta := v_qty - v_lot.qty_on_hand;
@@ -1901,11 +1909,300 @@ BEGIN
     p_actor_id,
     'BULK_IMPORT_TILE_LOTS',
     'tile_lots',
-    jsonb_build_object('mode', p_mode, 'imported_count', v_count),
+    jsonb_build_object('mode', p_mode, 'tx_type', v_add_tx_type, 'imported_count', v_count),
     COALESCE(NULLIF(TRIM(COALESCE(p_note, '')), ''), 'Import hàng loạt tồn kho lô (' || p_mode || ')')
   );
 
   RETURN v_count;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- I. Bổ sung sản phẩm mua thêm vào đơn hàng (nguyên tử: giữ kho hoặc xuất bù công nợ tùy trạng thái đơn)
+CREATE OR REPLACE FUNCTION public.add_order_addon_item(
+  p_order_id UUID,
+  p_product_id UUID,
+  p_lot_id UUID,
+  p_qty_boxes INTEGER,
+  p_actor_id UUID
+)
+RETURNS VOID AS $$
+DECLARE
+  v_actor_id UUID;
+  v_actor RECORD;
+  v_order RECORD;
+  v_product RECORD;
+  v_lot RECORD;
+  v_customer_type customer_type := 'homeowner';
+  v_unit_price NUMERIC(15, 2);
+  v_line_total NUMERIC(15, 2);
+  v_extra_weight NUMERIC(10, 2);
+BEGIN
+  v_actor_id := COALESCE(p_actor_id, auth.uid());
+  IF auth.uid() IS NOT NULL AND v_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người bổ sung đơn hàng';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = v_actor_id AND is_active = true;
+
+  IF NOT FOUND OR v_actor.role NOT IN ('sales', 'branch_manager') THEN
+    RAISE EXCEPTION 'Bạn không có quyền bổ sung gạch vào đơn hàng';
+  END IF;
+
+  IF p_qty_boxes IS NULL OR p_qty_boxes <= 0 THEN
+    RAISE EXCEPTION 'Số lượng thùng mua thêm phải lớn hơn 0';
+  END IF;
+
+  SELECT * INTO v_order
+  FROM public.orders
+  WHERE id = p_order_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy đơn hàng';
+  END IF;
+
+  IF v_order.branch_id IS DISTINCT FROM v_actor.branch_id THEN
+    RAISE EXCEPTION 'Đơn hàng không thuộc chi nhánh của bạn';
+  END IF;
+
+  IF v_actor.role = 'sales' AND v_order.sales_id IS DISTINCT FROM v_actor_id THEN
+    RAISE EXCEPTION 'NVKD chỉ được bổ sung vào đơn hàng do mình phụ trách';
+  END IF;
+
+  IF v_order.status::text = 'cancelled' THEN
+    RAISE EXCEPTION 'Không thể bổ sung gạch vào đơn hàng đã hủy';
+  END IF;
+
+  IF v_actor.role = 'sales' AND v_order.status::text NOT IN ('draft_ai', 'pending_warehouse') THEN
+    RAISE EXCEPTION 'Đơn hàng đã xuất kho; NVKD vui lòng tạo đơn hàng bổ sung mới hoặc nhờ Trưởng chi nhánh xử lý';
+  END IF;
+
+  SELECT * INTO v_product
+  FROM public.products
+  WHERE id = p_product_id AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Sản phẩm không tồn tại hoặc đã ngưng kinh doanh';
+  END IF;
+
+  SELECT * INTO v_lot
+  FROM public.tile_lots
+  WHERE id = p_lot_id
+    AND branch_id = v_order.branch_id
+    AND product_id = p_product_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy lô gạch hợp lệ tại chi nhánh';
+  END IF;
+
+  IF (v_lot.qty_on_hand - v_lot.qty_reserved) < p_qty_boxes THEN
+    RAISE EXCEPTION 'Tồn kho khả dụng lô % chỉ còn % thùng, không đủ bổ sung % thùng',
+      v_lot.lot_code, GREATEST(0, v_lot.qty_on_hand - v_lot.qty_reserved), p_qty_boxes;
+  END IF;
+
+  IF v_order.customer_id IS NOT NULL THEN
+    SELECT customer_type INTO v_customer_type
+    FROM public.customers
+    WHERE id = v_order.customer_id;
+    v_customer_type := COALESCE(v_customer_type, 'homeowner');
+  END IF;
+
+  v_unit_price := CASE
+    WHEN v_customer_type IN ('contractor', 'designer', 'project') THEN v_product.contractor_price
+    ELSE v_product.retail_price
+  END;
+  v_line_total := ROUND(p_qty_boxes * v_unit_price, 0);
+  v_extra_weight := p_qty_boxes * COALESCE(v_product.weight_kg_per_box, 0);
+
+  IF v_order.status::text IN ('draft_ai', 'pending_warehouse') THEN
+    UPDATE public.tile_lots
+    SET qty_reserved = qty_reserved + p_qty_boxes
+    WHERE id = p_lot_id;
+  ELSE
+    UPDATE public.tile_lots
+    SET qty_on_hand = qty_on_hand - p_qty_boxes
+    WHERE id = p_lot_id;
+
+    INSERT INTO public.inventory_transactions (
+      branch_id, order_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note
+    )
+    VALUES (
+      v_order.branch_id,
+      p_order_id,
+      p_product_id,
+      p_lot_id,
+      'export_sale',
+      -p_qty_boxes,
+      v_actor_id,
+      'Khách mua thêm vào đơn ' || v_order.order_code
+    );
+
+    IF v_order.customer_id IS NOT NULL AND v_line_total > 0 THEN
+      PERFORM set_config('app.allow_debt_mutation', '1', true);
+      UPDATE public.customers
+      SET debt_balance = COALESCE(debt_balance, 0) + v_line_total
+      WHERE id = v_order.customer_id;
+      PERFORM set_config('app.allow_debt_mutation', '0', true);
+    END IF;
+  END IF;
+
+  INSERT INTO public.order_items (
+    order_id, product_id, lot_id, qty_boxes, unit_price, line_total, item_type
+  )
+  VALUES (
+    p_order_id, p_product_id, p_lot_id, p_qty_boxes, v_unit_price, v_line_total, 'addon'
+  );
+
+  UPDATE public.orders
+  SET total_amount = COALESCE(total_amount, 0) + v_line_total,
+      total_weight_kg = COALESCE(total_weight_kg, 0) + v_extra_weight,
+      updated_at = now()
+  WHERE id = p_order_id;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    v_order.branch_id,
+    v_actor_id,
+    'ADD_ORDER_ADDON',
+    'orders',
+    p_order_id,
+    jsonb_build_object(
+      'product_id', p_product_id,
+      'lot_id', p_lot_id,
+      'qty_boxes', p_qty_boxes,
+      'unit_price', v_unit_price,
+      'line_total', v_line_total
+    ),
+    'Bổ sung +' || p_qty_boxes || ' thùng ' || v_product.sku || ' vào đơn ' || v_order.order_code
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- J. Thủ kho / Trưởng CN kiểm kê điều chỉnh tồn lô (hỗ trợ hạch toán bể vỡ theo giá vốn bảo mật)
+CREATE OR REPLACE FUNCTION public.warehouse_stocktake_adjust(
+  p_branch_id UUID,
+  p_lot_id UUID,
+  p_actual_qty INTEGER,
+  p_is_breakage BOOLEAN,
+  p_actor_id UUID,
+  p_reason TEXT DEFAULT 'Kiểm kê thực tế'
+)
+RETURNS VOID AS $$
+DECLARE
+  v_actor_id UUID;
+  v_actor RECORD;
+  v_lot RECORD;
+  v_diff INTEGER;
+  v_is_breakage BOOLEAN;
+  v_tx_type TEXT;
+  v_broken_boxes INTEGER := 0;
+  v_cost_price NUMERIC(15, 2) := 0;
+  v_expense_amount NUMERIC(15, 2) := 0;
+  v_clean_reason TEXT;
+BEGIN
+  v_actor_id := COALESCE(p_actor_id, auth.uid());
+  IF auth.uid() IS NOT NULL AND v_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người kiểm kê';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = v_actor_id
+    AND branch_id = p_branch_id
+    AND is_active = true
+    AND role IN ('warehouse', 'branch_manager');
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Thủ kho hoặc Trưởng chi nhánh mới được kiểm kê điều chỉnh tồn kho';
+  END IF;
+
+  IF p_actual_qty IS NULL OR p_actual_qty < 0 THEN
+    RAISE EXCEPTION 'Số lượng kiểm kê thực tế không được âm';
+  END IF;
+
+  SELECT * INTO v_lot
+  FROM public.tile_lots
+  WHERE id = p_lot_id AND branch_id = p_branch_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy lô gạch tại chi nhánh';
+  END IF;
+
+  IF p_actual_qty < v_lot.qty_reserved THEN
+    RAISE EXCEPTION 'Tồn thực tế (%) không thể thấp hơn số lượng đang giữ cho đơn (% thùng)',
+      p_actual_qty, v_lot.qty_reserved;
+  END IF;
+
+  v_diff := p_actual_qty - v_lot.qty_on_hand;
+  v_is_breakage := COALESCE(p_is_breakage, false) AND v_diff < 0;
+  v_tx_type := CASE WHEN v_is_breakage THEN 'breakage_out' ELSE 'stocktake_adjust' END;
+  v_clean_reason := COALESCE(
+    NULLIF(TRIM(COALESCE(p_reason, '')), ''),
+    CASE
+      WHEN v_is_breakage THEN 'Hao hụt bể vỡ tại kho lô ' || v_lot.lot_code
+      ELSE 'Kiểm kê thực tế lô ' || v_lot.lot_code
+    END
+  );
+
+  UPDATE public.tile_lots
+  SET qty_on_hand = p_actual_qty
+  WHERE id = p_lot_id;
+
+  INSERT INTO public.inventory_transactions (
+    branch_id, product_id, lot_id, tx_type, qty_boxes, performed_by, note
+  )
+  VALUES (
+    p_branch_id,
+    v_lot.product_id,
+    v_lot.id,
+    v_tx_type,
+    v_diff,
+    v_actor_id,
+    v_clean_reason
+  );
+
+  IF v_is_breakage THEN
+    v_broken_boxes := ABS(v_diff);
+    SELECT COALESCE(cost_price, 0) INTO v_cost_price
+    FROM public.product_costs
+    WHERE product_id = v_lot.product_id;
+
+    v_expense_amount := COALESCE(v_cost_price, 0) * v_broken_boxes;
+
+    INSERT INTO public.branch_expenses (
+      branch_id, expense_type, amount, order_id, description, created_by
+    )
+    VALUES (
+      p_branch_id,
+      'breakage',
+      v_expense_amount,
+      NULL,
+      'Bể vỡ tại kho ' || v_broken_boxes || ' thùng (' || v_lot.lot_code || '): ' || v_clean_reason,
+      v_actor_id
+    );
+  END IF;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    p_branch_id,
+    v_actor_id,
+    CASE WHEN v_is_breakage THEN 'WAREHOUSE_STOCKTAKE_BREAKAGE' ELSE 'WAREHOUSE_STOCKTAKE_ADJUST' END,
+    'tile_lots',
+    v_lot.id,
+    jsonb_build_object(
+      'lot_code', v_lot.lot_code,
+      'previous_qty', v_lot.qty_on_hand,
+      'actual_qty', p_actual_qty,
+      'diff', v_diff,
+      'is_breakage', v_is_breakage,
+      'expense_amount', v_expense_amount
+    ),
+    v_clean_reason
+  );
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
@@ -1937,8 +2234,14 @@ GRANT EXECUTE ON FUNCTION public.collect_customer_debt(UUID, UUID, UUID, NUMERIC
 REVOKE ALL ON FUNCTION public.record_operating_expense(UUID, TEXT, NUMERIC, TEXT, UUID, TEXT, DATE, UUID) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.record_operating_expense(UUID, TEXT, NUMERIC, TEXT, UUID, TEXT, DATE, UUID) TO authenticated, service_role;
 
-REVOKE ALL ON FUNCTION public.bulk_import_tile_lots(UUID, TEXT, JSONB, UUID, TEXT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.bulk_import_tile_lots(UUID, TEXT, JSONB, UUID, TEXT) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.bulk_import_tile_lots(UUID, TEXT, JSONB, UUID, TEXT, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.bulk_import_tile_lots(UUID, TEXT, JSONB, UUID, TEXT, TEXT) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.add_order_addon_item(UUID, UUID, UUID, INTEGER, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.add_order_addon_item(UUID, UUID, UUID, INTEGER, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.warehouse_stocktake_adjust(UUID, UUID, INTEGER, BOOLEAN, UUID, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.warehouse_stocktake_adjust(UUID, UUID, INTEGER, BOOLEAN, UUID, TEXT) TO authenticated, service_role;
 
 -- ============================================================================
 -- 18. ROW LEVEL SECURITY (RLS) - MA TRẬN PHÂN QUYỀN TẠI TẦNG DATABASE

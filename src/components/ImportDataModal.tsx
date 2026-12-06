@@ -212,14 +212,16 @@ export default function ImportDataModal({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const openSessionKey = isOpen ? `${userRole}:${initialMode || ''}` : '';
-  if (isOpen && openSessionKey !== lastOpenedKey) {
+  if (openSessionKey !== lastOpenedKey) {
     setLastOpenedKey(openSessionKey);
-    setSelectedMode(defaultMode);
-    setLotMode('add');
-    setImportNote('');
-    setSelectedFileName('');
-    setRawRows(null);
-    setErrorMsg(null);
+    if (isOpen) {
+      setSelectedMode(defaultMode);
+      setLotMode('add');
+      setImportNote('');
+      setSelectedFileName('');
+      setRawRows(null);
+      setErrorMsg(null);
+    }
   }
 
   const mode: ImportMode = allowedModes.includes(selectedMode) ? selectedMode : defaultMode;

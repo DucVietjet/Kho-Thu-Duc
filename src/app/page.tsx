@@ -12,6 +12,7 @@ import {
 } from '@/types/domain';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
 import {
+  addOrderAddonItemRpc,
   approveAdjustmentRequestRpc,
   type BranchSnapshot,
   bulkImportTileLotsRpc,
@@ -29,6 +30,7 @@ import {
   type StaffProfilePatch,
   updateStaffProfile,
   uploadPodImage,
+  warehouseStocktakeAdjustRpc,
 } from '@/lib/supabase/data-service';
 import { normalizeVietnamPhone } from '@/lib/file-importer';
 import SalesOrderWorkspace, {
@@ -93,14 +95,6 @@ function formatVnd(amount: number): string {
   }).format(amount);
 }
 
-function isContractorTier(customerType: string): boolean {
-  return (
-    customerType === 'contractor' ||
-    customerType === 'designer' ||
-    customerType === 'project'
-  );
-}
-
 export default function BranchOperationsApp() {
   const router = useRouter();
   const [authLoading, setAuthLoading] = useState(true);
@@ -135,6 +129,14 @@ export default function BranchOperationsApp() {
   } | null>(null);
 
   const supabaseReady = isSupabaseConfigured();
+
+  const clearQrSalesSelection = useCallback(() => {
+    setQrSalesSelection(null);
+  }, []);
+
+  const clearQrWarehouseLotSelection = useCallback(() => {
+    setQrWarehouseLotSelection(null);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -534,6 +536,12 @@ export default function BranchOperationsApp() {
   const canUseQrScanner = currentUser.role !== 'driver';
 
   const openTab = (tab: TabKey) => {
+    if (tab !== 'sales') {
+      setQrSalesSelection(null);
+    }
+    if (tab !== 'warehouse') {
+      setQrWarehouseLotSelection(null);
+    }
     setSelectedTab(tab);
     setMobileMoreOpen(false);
   };
@@ -552,12 +560,7 @@ export default function BranchOperationsApp() {
           c.phone.replace(/\s+/g, '') === rawPhone.replace(/\s+/g, '')
       );
 
-      if (
-        existingCustomer &&
-        currentUser.role === 'sales' &&
-        existingCustomer.assigned_sales_id &&
-        existingCustomer.assigned_sales_id !== currentUser.id
-      ) {
+      if (existingCustomer) {
         resolvedCustomerId = existingCustomer.id;
       } else {
         const upsertedCustomers = await bulkUpsertCustomers(currentUser.branch_id, [
@@ -569,7 +572,7 @@ export default function BranchOperationsApp() {
             assigned_sales_id: currentUser.id,
           },
         ]);
-        resolvedCustomerId = upsertedCustomers[0]?.id ?? existingCustomer?.id ?? null;
+        resolvedCustomerId = upsertedCustomers[0]?.id ?? null;
       }
     }
 
@@ -616,138 +619,17 @@ export default function BranchOperationsApp() {
     qtyBoxes: number
   ) => {
     const cleanBoxes = Math.trunc(qtyBoxes);
-    if (cleanBoxes <= 0) {
-      throw new Error('Số lượng mua thêm phải lớn hơn 0.');
-    }
+    await addOrderAddonItemRpc({
+      orderId,
+      productId,
+      lotId,
+      qtyBoxes: cleanBoxes,
+      actorId: currentUser.id,
+    });
 
     const ord = orders.find((o) => o.id === orderId);
-    const prod = products.find((p) => p.id === productId);
-    const lot = lots.find((l) => l.id === lotId);
-    if (!ord || !prod || !lot) {
-      throw new Error('Không tìm thấy đơn hàng, sản phẩm hoặc lô gạch tương ứng.');
-    }
-
-    const supabase = createClient();
-    const { data: freshLot, error: lotFetchError } = await supabase
-      .from('tile_lots')
-      .select('qty_on_hand, qty_reserved')
-      .eq('id', lotId)
-      .single();
-
-    if (lotFetchError || !freshLot) {
-      throw new Error(formatSupabaseError(lotFetchError, 'Không thể kiểm tra tồn kho lô gạch'));
-    }
-
-    const freshOnHand = Number(freshLot.qty_on_hand ?? 0);
-    const freshReserved = Number(freshLot.qty_reserved ?? 0);
-    const available = freshOnHand - freshReserved;
-    if (available < cleanBoxes) {
-      throw new Error(
-        `Tồn kho khả dụng lô ${lot.lot_code} chỉ còn ${Math.max(0, available)} thùng.`
-      );
-    }
-
-    const linkedCustomer = ord.customer_id
-      ? customers.find((c) => c.id === ord.customer_id)
-      : undefined;
-    const useContractorPrice = linkedCustomer
-      ? isContractorTier(linkedCustomer.customer_type)
-      : false;
-    const existingItem = ord.items.find((i) => i.product_id === productId);
-    const unitPrice =
-      existingItem?.unit_price ??
-      (useContractorPrice ? prod.contractor_price : prod.retail_price);
-    const extraAmount = Math.round(cleanBoxes * unitPrice);
-    const extraWeight = cleanBoxes * (prod.weight_kg_per_box || 0);
-    const isPreExport = ord.status === 'pending_warehouse' || ord.status === 'draft_ai';
-
-    if (isPreExport) {
-      const { error: reserveError } = await supabase
-        .from('tile_lots')
-        .update({ qty_reserved: freshReserved + cleanBoxes })
-        .eq('id', lotId);
-      if (reserveError) {
-        throw new Error(formatSupabaseError(reserveError, 'Không thể giữ tồn kho lô gạch'));
-      }
-    } else {
-      const { error: deductError } = await supabase
-        .from('tile_lots')
-        .update({ qty_on_hand: Math.max(0, freshOnHand - cleanBoxes) })
-        .eq('id', lotId);
-      if (deductError) {
-        throw new Error(formatSupabaseError(deductError, 'Không thể trừ tồn kho lô gạch'));
-      }
-
-      const { error: txError } = await supabase.from('inventory_transactions').insert({
-        branch_id: currentUser.branch_id,
-        order_id: orderId,
-        product_id: productId,
-        lot_id: lotId,
-        tx_type: 'export_sale',
-        qty_boxes: -cleanBoxes,
-        performed_by: currentUser.id,
-        note: `Khách mua thêm vào đơn ${ord.order_code}`,
-      });
-      if (txError) {
-        throw new Error(formatSupabaseError(txError, 'Không thể ghi thẻ kho'));
-      }
-
-      if (ord.customer_id && extraAmount > 0) {
-        const { data: freshCust } = await supabase
-          .from('customers')
-          .select('debt_balance')
-          .eq('id', ord.customer_id)
-          .maybeSingle();
-        if (freshCust) {
-          const nextDebt = Number(freshCust.debt_balance ?? 0) + extraAmount;
-          const { error: debtErr } = await supabase
-            .from('customers')
-            .update({ debt_balance: nextDebt })
-            .eq('id', ord.customer_id);
-          if (debtErr) {
-            throw new Error(formatSupabaseError(debtErr, 'Không thể cập nhật dư nợ khách hàng'));
-          }
-        }
-      }
-    }
-
-    const { error: itemError } = await supabase.from('order_items').insert({
-      order_id: orderId,
-      product_id: productId,
-      lot_id: lotId,
-      qty_boxes: cleanBoxes,
-      unit_price: unitPrice,
-      line_total: extraAmount,
-      item_type: 'addon',
-    });
-    if (itemError) {
-      throw new Error(formatSupabaseError(itemError, 'Không thể thêm dòng gạch vào đơn'));
-    }
-
-    const { error: orderUpdateError } = await supabase
-      .from('orders')
-      .update({
-        total_amount: ord.total_amount + extraAmount,
-        total_weight_kg: ord.total_weight_kg + extraWeight,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', orderId);
-    if (orderUpdateError) {
-      throw new Error(formatSupabaseError(orderUpdateError, 'Không thể cập nhật tổng tiền đơn'));
-    }
-
-    await supabase.from('audit_logs').insert({
-      branch_id: currentUser.branch_id,
-      actor_id: currentUser.id,
-      action: 'ADD_ORDER_ADDON',
-      table_name: 'orders',
-      record_id: orderId,
-      new_data: { product_id: productId, lot_id: lotId, qty_boxes: cleanBoxes, extraAmount },
-      reason: `Bổ sung +${cleanBoxes} thùng ${prod.sku} vào đơn ${ord.order_code}`,
-    });
-
     await refreshSnapshot();
-    showToast(`Đã bổ sung +${cleanBoxes} thùng vào đơn ${ord.order_code}.`);
+    showToast(`Đã bổ sung +${cleanBoxes} thùng vào đơn ${ord?.order_code || ''}.`);
   };
 
   const handleRecordBreakage = async (
@@ -835,64 +717,26 @@ export default function BranchOperationsApp() {
       throw new Error('Số lượng nhập kho phải lớn hơn 0.');
     }
 
-    if (sourceType === 'import_purchase') {
-      await bulkImportTileLotsRpc(
-        currentUser.branch_id,
-        'add',
-        [
-          {
-            product_id: lot.product_id,
-            lot_code: lot.lot_code,
-            shade_tone: lot.shade_tone,
-            qty: cleanQty,
-          },
-        ],
-        currentUser.id,
-        note || `Nhập từ Kho Tổng lô ${lot.lot_code}`
-      );
-    } else {
-      const supabase = createClient();
-      const { data: freshLot, error: fetchError } = await supabase
-        .from('tile_lots')
-        .select('qty_on_hand')
-        .eq('id', lotId)
-        .single();
-      if (fetchError || !freshLot) {
-        throw new Error(formatSupabaseError(fetchError, 'Không thể kiểm tra tồn kho lô gạch'));
-      }
+    const defaultNote =
+      sourceType === 'import_transfer'
+        ? `Nhập điều chuyển lô ${lot.lot_code}`
+        : `Nhập từ Kho Tổng lô ${lot.lot_code}`;
 
-      const nextQty = Number(freshLot.qty_on_hand ?? 0) + cleanQty;
-      const { error: updateError } = await supabase
-        .from('tile_lots')
-        .update({ qty_on_hand: nextQty })
-        .eq('id', lotId);
-      if (updateError) {
-        throw new Error(formatSupabaseError(updateError, 'Không thể cập nhật tồn kho điều chuyển'));
-      }
-
-      const { error: txError } = await supabase.from('inventory_transactions').insert({
-        branch_id: currentUser.branch_id,
-        product_id: lot.product_id,
-        lot_id: lot.id,
-        tx_type: 'import_transfer',
-        qty_boxes: cleanQty,
-        performed_by: currentUser.id,
-        note: note || `Điều chuyển về lô ${lot.lot_code}`,
-      });
-      if (txError) {
-        throw new Error(formatSupabaseError(txError, 'Không thể ghi thẻ kho nhập điều chuyển'));
-      }
-
-      await supabase.from('audit_logs').insert({
-        branch_id: currentUser.branch_id,
-        actor_id: currentUser.id,
-        action: 'IMPORT_TRANSFER',
-        table_name: 'tile_lots',
-        record_id: lot.id,
-        new_data: { qty_added: cleanQty, qty_on_hand: nextQty },
-        reason: note || `Nhập điều chuyển +${cleanQty} thùng vào lô ${lot.lot_code}`,
-      });
-    }
+    await bulkImportTileLotsRpc(
+      currentUser.branch_id,
+      'add',
+      [
+        {
+          product_id: lot.product_id,
+          lot_code: lot.lot_code,
+          shade_tone: lot.shade_tone,
+          qty: cleanQty,
+        },
+      ],
+      currentUser.id,
+      note || defaultNote,
+      sourceType
+    );
 
     await refreshSnapshot();
     showToast(`Đã nhập +${cleanQty} thùng vào lô ${lot.lot_code}.`);
@@ -912,87 +756,21 @@ export default function BranchOperationsApp() {
     const cleanActual = Math.max(0, Math.trunc(actualQty));
     const diff = cleanActual - lot.qty_on_hand;
 
-    if (isBreakage && diff < 0) {
-      const brokenBoxes = Math.abs(diff);
-      const supabase = createClient();
-
-      if (isManager) {
-        const { error } = await supabase.rpc('record_breakage_and_replace', {
-          p_branch_id: currentUser.branch_id,
-          p_order_id: null,
-          p_product_id: lot.product_id,
-          p_lot_id: lot.id,
-          p_qty_boxes: brokenBoxes,
-          p_actor_id: currentUser.id,
-          p_note: reason || `Bể vỡ tại kho lô ${lot.lot_code}`,
-        });
-        if (error) {
-          throw new Error(formatSupabaseError(error, 'Không thể ghi nhận bể vỡ tại kho'));
-        }
-        await refreshSnapshot();
-        showToast(`Đã ghi nhận bể vỡ -${brokenBoxes} thùng lô ${lot.lot_code} và trừ chi phí vận hành.`);
-        return;
-      }
-
-      if (cleanActual < lot.qty_reserved) {
-        throw new Error(
-          `Tồn thực tế (${cleanActual}) không thể thấp hơn số lượng đang giữ cho đơn (${lot.qty_reserved} thùng).`
-        );
-      }
-
-      const { error: lotError } = await supabase
-        .from('tile_lots')
-        .update({ qty_on_hand: cleanActual })
-        .eq('id', lot.id);
-      if (lotError) {
-        throw new Error(formatSupabaseError(lotError, 'Không thể cập nhật tồn kho bể vỡ'));
-      }
-
-      const { error: txError } = await supabase.from('inventory_transactions').insert({
-        branch_id: currentUser.branch_id,
-        product_id: lot.product_id,
-        lot_id: lot.id,
-        tx_type: 'breakage_out',
-        qty_boxes: -brokenBoxes,
-        performed_by: currentUser.id,
-        note: reason || `Bể vỡ tại kho lô ${lot.lot_code}`,
-      });
-      if (txError) {
-        throw new Error(formatSupabaseError(txError, 'Không thể ghi thẻ kho bể vỡ'));
-      }
-
-      await supabase.from('audit_logs').insert({
-        branch_id: currentUser.branch_id,
-        actor_id: currentUser.id,
-        action: 'WAREHOUSE_STOCKTAKE_BREAKAGE',
-        table_name: 'tile_lots',
-        record_id: lot.id,
-        new_data: { qty_on_hand: cleanActual, broken_boxes: brokenBoxes },
-        reason: reason || `Thủ kho báo bể vỡ ${brokenBoxes} thùng lô ${lot.lot_code}`,
-      });
-
-      await refreshSnapshot();
-      showToast(`Đã cập nhật hao hụt bể vỡ lô ${lot.lot_code} vào thẻ kho.`);
-      return;
-    }
-
-    await bulkImportTileLotsRpc(
-      currentUser.branch_id,
-      'overwrite',
-      [
-        {
-          product_id: lot.product_id,
-          lot_code: lot.lot_code,
-          shade_tone: lot.shade_tone,
-          qty: cleanActual,
-        },
-      ],
-      currentUser.id,
-      reason || `Kiểm kê thực tế lô ${lot.lot_code}`
-    );
+    await warehouseStocktakeAdjustRpc({
+      branchId: currentUser.branch_id,
+      lotId,
+      actualQty: cleanActual,
+      isBreakage,
+      actorId: currentUser.id,
+      reason: reason || (isBreakage ? `Bể vỡ tại kho lô ${lot.lot_code}` : `Kiểm kê thực tế lô ${lot.lot_code}`),
+    });
 
     await refreshSnapshot();
-    showToast(`Đã cập nhật kiểm kê lô ${lot.lot_code} (${diff >= 0 ? `+${diff}` : diff} thùng).`);
+    if (isBreakage && diff < 0) {
+      showToast(`Đã ghi nhận bể vỡ ${diff} thùng lô ${lot.lot_code} và hạch toán chi phí vận hành.`);
+    } else {
+      showToast(`Đã cập nhật kiểm kê lô ${lot.lot_code} (${diff >= 0 ? `+${diff}` : diff} thùng).`);
+    }
   };
 
   const handleDriverAcceptOrder = async (orderId: string) => {
@@ -1073,6 +851,7 @@ export default function BranchOperationsApp() {
 
   const handleSelectQrForSale = (productId: string, lotId: string) => {
     setQrScannerOpen(false);
+    setQrWarehouseLotSelection(null);
     setQrSalesSelection({ productId, lotId, seq: Date.now() });
     setSelectedTab('sales');
     const prod = products.find((p) => p.id === productId);
@@ -1083,6 +862,7 @@ export default function BranchOperationsApp() {
   const handleSelectQrForWarehouse = (lotId: string) => {
     const lot = lots.find((l) => l.id === lotId);
     setQrScannerOpen(false);
+    setQrSalesSelection(null);
     if (lot) {
       setQrWarehouseLotSelection({ lotId: lot.id, lotCode: lot.lot_code, seq: Date.now() });
     }
@@ -1282,13 +1062,14 @@ export default function BranchOperationsApp() {
             adjustmentRequests={adjustmentRequests}
             onCreateOrder={handleCreateOrder}
             onCreateAdjustmentRequest={handleCreateAdjustmentRequest}
-            onAddExtraToOrder={isManager ? handleAddExtraToOrder : undefined}
+            onAddExtraToOrder={handleAddExtraToOrder}
             onRecordBreakage={isManager ? handleRecordBreakage : undefined}
             onProcessReturn80={isManager ? handleProcessReturn80 : undefined}
             onOpenPrintSheet={(ord) => setPrintOrder(ord)}
             onOpenQrScanner={() => setQrScannerOpen(true)}
             onOpenImportModal={() => openImportForMode('customers')}
             qrSelection={qrSalesSelection}
+            onQrSelectionConsumed={clearQrSalesSelection}
           />
         )}
 
@@ -1318,6 +1099,7 @@ export default function BranchOperationsApp() {
             onOpenQrScanner={() => setQrScannerOpen(true)}
             onOpenQrLabel={handleOpenQrLabel}
             qrLotSelection={qrWarehouseLotSelection}
+            onQrLotSelectionConsumed={clearQrWarehouseLotSelection}
           />
         )}
 
