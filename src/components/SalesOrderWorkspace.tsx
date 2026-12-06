@@ -103,6 +103,7 @@ interface SalesOrderWorkspaceProps {
   onOpenPrintSheet?: (order: Order) => void;
   onOpenQrScanner?: () => void;
   onOpenImportModal?: () => void;
+  qrSelection?: { productId: string; lotId: string; seq: number } | null;
 }
 
 interface OrderLineDraft {
@@ -203,10 +204,12 @@ export default function SalesOrderWorkspace({
   onOpenPrintSheet,
   onOpenQrScanner,
   onOpenImportModal,
+  qrSelection,
 }: SalesOrderWorkspaceProps) {
   const [zaloText, setZaloText] = useState('');
   const [parsing, setParsing] = useState(false);
   const [aiNote, setAiNote] = useState<string | null>(null);
+  const [lastQrSeq, setLastQrSeq] = useState(0);
 
   // Khách hàng & bảng giá (giá lẻ / giá thợ)
   const [customerSearch, setCustomerSearch] = useState('');
@@ -221,6 +224,34 @@ export default function SalesOrderWorkspace({
     { key: 'line-1', productId: '', lotId: '', qtyBoxes: 10 },
   ]);
   const [lineSeq, setLineSeq] = useState(2);
+
+  if (qrSelection && qrSelection.seq !== lastQrSeq) {
+    setLastQrSeq(qrSelection.seq);
+    setOrderLines((prev) => {
+      const first = prev[0];
+      if (first && !first.productId) {
+        return [
+          { ...first, productId: qrSelection.productId, lotId: qrSelection.lotId },
+          ...prev.slice(1),
+        ];
+      }
+      const alreadyExists = prev.some(
+        (line) => line.productId === qrSelection.productId && line.lotId === qrSelection.lotId
+      );
+      if (alreadyExists) {
+        return prev;
+      }
+      return [
+        {
+          key: `line-qr-${qrSelection.seq}`,
+          productId: qrSelection.productId,
+          lotId: qrSelection.lotId,
+          qtyBoxes: 10,
+        },
+        ...prev,
+      ];
+    });
+  }
 
   const [depositAmount, setDepositAmount] = useState(0);
   const [depositPaymentMethod, setDepositPaymentMethod] =

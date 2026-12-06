@@ -49,6 +49,7 @@ interface WarehouseWorkspaceProps {
   onOpenImportModal?: () => void;
   onOpenQrScanner?: () => void;
   onOpenQrLabel?: (product: TileProduct, lot: TileLot) => void;
+  qrLotSelection?: { lotId: string; lotCode: string; seq: number } | null;
 }
 
 type WarehouseTab = 'export_queue' | 'stock_lots' | 'import_history';
@@ -312,10 +313,19 @@ export default function WarehouseWorkspace({
   onOpenImportModal,
   onOpenQrScanner,
   onOpenQrLabel,
+  qrLotSelection,
 }: WarehouseWorkspaceProps) {
   const [subTab, setSubTab] = useState<WarehouseTab>('export_queue');
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyLowStock, setOnlyLowStock] = useState(false);
+  const [lastQrLotSeq, setLastQrLotSeq] = useState(0);
+
+  if (qrLotSelection && qrLotSelection.seq !== lastQrLotSeq) {
+    setLastQrLotSeq(qrLotSelection.seq);
+    setSubTab('stock_lots');
+    setSearchQuery(qrLotSelection.lotCode);
+    setOnlyLowStock(false);
+  }
 
   // Chỉ định tài xế theo từng đơn
   const [selectedDrivers, setSelectedDrivers] = useState<Record<string, string>>({});
