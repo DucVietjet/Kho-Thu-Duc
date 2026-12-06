@@ -279,10 +279,16 @@ export default function QrScannerModal({
         return (b.qty_on_hand - b.qty_reserved) - (a.qty_on_hand - a.qty_reserved);
       });
 
+    const missingLotCode =
+      parsedQuery.kind === 'tile' && parsedQuery.lotQuery && !matchedLot
+        ? parsedQuery.lotQuery
+        : null;
+
     return {
       type: 'matched' as const,
       product: matchedProduct,
-      highlightedLotId: matchedLot?.id || productLots[0]?.id || '',
+      highlightedLotId: matchedLot?.id || '',
+      missingLotCode,
       lots: productLots,
     };
   }, [activeQuery, parsedQuery, products, lots]);
@@ -414,7 +420,7 @@ export default function QrScannerModal({
                         setManualInput(sampleCode);
                         setActiveQuery(sampleCode);
                       }}
-                      className="min-h-[32px] px-2.5 py-1 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-mono text-slate-700 cursor-pointer"
+                      className="min-h-[44px] px-3 py-2 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-mono text-slate-700 cursor-pointer"
                     >
                       {sampleCode}
                     </button>
@@ -485,6 +491,18 @@ export default function QrScannerModal({
                 <div className="text-xs font-semibold text-slate-700">
                   Tồn kho khả dụng theo Lô ({scanResult.lots.length} lô)
                 </div>
+
+                {scanResult.missingLotCode && (
+                  <div
+                    role="status"
+                    className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+                    <span>
+                      Không tìm thấy lô <strong className="font-mono">{scanResult.missingLotCode}</strong> tại chi nhánh — hiển thị các lô hiện có của mã gạch.
+                    </span>
+                  </div>
+                )}
 
                 {scanResult.lots.length === 0 ? (
                   <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">

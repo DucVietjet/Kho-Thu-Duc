@@ -160,6 +160,48 @@ function rebuildPreviewSummary<T>(rows: ImportPreviewRow<T>[]): ImportPreviewRes
   };
 }
 
+function hasProductRowMutation(row: ProductImportRow, existing?: TileProduct): boolean {
+  if (!existing) return true;
+  if (row.name !== undefined && row.name.trim() !== existing.name.trim()) return true;
+  if (row.size_label !== undefined && row.size_label.trim() !== existing.size_label.trim()) return true;
+  if (row.material !== undefined && row.material.trim() !== existing.material.trim()) return true;
+  if (row.surface !== undefined && row.surface.trim() !== existing.surface.trim()) return true;
+  if (row.sqm_per_box !== undefined && row.sqm_per_box !== existing.sqm_per_box) return true;
+  if (row.pieces_per_box !== undefined && row.pieces_per_box !== existing.pieces_per_box) return true;
+  if (row.weight_kg_per_box !== undefined && row.weight_kg_per_box !== existing.weight_kg_per_box) return true;
+  if (row.retail_price !== undefined && row.retail_price !== existing.retail_price) return true;
+  if (row.contractor_price !== undefined && row.contractor_price !== existing.contractor_price) return true;
+  if (row.cost_price !== undefined && row.cost_price !== existing.cost_price) return true;
+  if (row.image_url !== undefined && row.image_url.trim() !== (existing.image_url || '').trim()) return true;
+  if (
+    row.external_ref_id !== undefined &&
+    row.external_ref_id.trim() !== (existing.external_ref_id || '').trim()
+  ) {
+    return true;
+  }
+  if (row.is_active !== undefined && row.is_active !== existing.is_active) return true;
+  return false;
+}
+
+function toBulkProductInput(row: ProductImportRow): BulkProductUpsertInput {
+  return {
+    sku: row.sku,
+    ...(row.name !== undefined ? { name: row.name } : {}),
+    ...(row.size_label !== undefined ? { size_label: row.size_label } : {}),
+    ...(row.material !== undefined ? { material: row.material } : {}),
+    ...(row.surface !== undefined ? { surface: row.surface } : {}),
+    ...(row.sqm_per_box !== undefined ? { sqm_per_box: row.sqm_per_box } : {}),
+    ...(row.pieces_per_box !== undefined ? { pieces_per_box: row.pieces_per_box } : {}),
+    ...(row.weight_kg_per_box !== undefined ? { weight_kg_per_box: row.weight_kg_per_box } : {}),
+    ...(row.retail_price !== undefined ? { retail_price: row.retail_price } : {}),
+    ...(row.contractor_price !== undefined ? { contractor_price: row.contractor_price } : {}),
+    ...(row.cost_price !== undefined ? { cost_price: row.cost_price } : {}),
+    ...(row.image_url !== undefined ? { image_url: row.image_url } : {}),
+    ...(row.external_ref_id !== undefined ? { external_ref_id: row.external_ref_id } : {}),
+    ...(row.is_active !== undefined ? { is_active: row.is_active } : {}),
+  };
+}
+
 function StatusBadge({ status }: { status: ImportRowStatus }) {
   if (status === 'error') {
     return (
@@ -427,22 +469,12 @@ export default function ImportDataModal({
         const validRows = productPreview.validRows;
 
         if (isManager) {
-          const productInputs: BulkProductUpsertInput[] = validRows.map((row) => ({
-            sku: row.sku,
-            name: row.name,
-            size_label: row.size_label,
-            material: row.material,
-            surface: row.surface,
-            sqm_per_box: row.sqm_per_box,
-            pieces_per_box: row.pieces_per_box,
-            weight_kg_per_box: row.weight_kg_per_box,
-            retail_price: row.retail_price,
-            contractor_price: row.contractor_price,
-            ...(row.cost_price !== undefined ? { cost_price: row.cost_price } : {}),
-            ...(row.image_url ? { image_url: row.image_url } : {}),
-            ...(row.external_ref_id ? { external_ref_id: row.external_ref_id } : {}),
-          }));
-          await bulkUpsertProducts(productInputs);
+          const productInputs: BulkProductUpsertInput[] = validRows
+            .filter((row) => hasProductRowMutation(row, productsBySku.get(row.sku)))
+            .map(toBulkProductInput);
+          if (productInputs.length > 0) {
+            await bulkUpsertProducts(productInputs);
+          }
         }
 
         const lotRows: BulkImportTileLotRowInput[] = validRows
@@ -471,10 +503,10 @@ export default function ImportDataModal({
         const customerInputs: BulkCustomerUpsertInput[] = customerPreview.validRows.map((row) => ({
           name: row.name,
           phone: row.phone,
-          address: row.address ?? null,
-          customer_type: row.customer_type,
+          ...(row.address !== undefined ? { address: row.address } : {}),
+          ...(row.customer_type !== undefined ? { customer_type: row.customer_type } : {}),
           ...(isSales ? { assigned_sales_id: currentUserId } : {}),
-          ...(row.external_ref_id ? { external_ref_id: row.external_ref_id } : {}),
+          ...(row.external_ref_id !== undefined ? { external_ref_id: row.external_ref_id } : {}),
         }));
         await bulkUpsertCustomers(branchId, customerInputs);
       }
@@ -786,7 +818,7 @@ export default function ImportDataModal({
                                   {row.data.sku || '-'}
                                 </td>
                                 <td className="px-3 py-2 text-slate-800 max-w-[200px] truncate">
-                                  {row.data.name || '-'}
+                                  {row.data.name || productsBySku.get(row.data.sku)?.name || '-'}
                                 </td>
                                 <td className="px-3 py-2 font-mono text-slate-700">
                                   {row.data.lot_code
@@ -799,7 +831,9 @@ export default function ImportDataModal({
                                 {isManager && (
                                   <>
                                     <td className="px-3 py-2 text-right font-mono tabular-nums">
-                                      {formatVnd(row.data.retail_price)}
+                                      {row.data.retail_price !== undefined
+                                        ? formatVnd(row.data.retail_price)
+                                        : '-'}
                                     </td>
                                     <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600">
                                       {row.data.cost_price !== undefined
@@ -851,7 +885,13 @@ export default function ImportDataModal({
                                   {row.data.phone || '-'}
                                 </td>
                                 <td className="px-3 py-2 text-slate-700">
-                                  {CUSTOMER_TYPE_LABELS[row.data.customer_type]}
+                                  {row.data.customer_type
+                                    ? CUSTOMER_TYPE_LABELS[row.data.customer_type]
+                                    : customersByPhone.get(row.data.phone)
+                                      ? CUSTOMER_TYPE_LABELS[
+                                          customersByPhone.get(row.data.phone)!.customer_type
+                                        ]
+                                      : '-'}
                                 </td>
                                 <td className="px-3 py-2 text-slate-600 max-w-[200px] truncate">
                                   {row.data.address || '-'}

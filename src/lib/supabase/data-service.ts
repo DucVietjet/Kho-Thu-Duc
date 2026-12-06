@@ -119,15 +119,15 @@ export interface StaffProfilePatch {
 
 export interface BulkProductUpsertInput {
   sku: string;
-  name: string;
-  size_label: string;
+  name?: string;
+  size_label?: string;
   material?: string;
   surface?: string;
-  sqm_per_box: number;
-  pieces_per_box: number;
-  weight_kg_per_box: number;
-  retail_price: number;
-  contractor_price: number;
+  sqm_per_box?: number;
+  pieces_per_box?: number;
+  weight_kg_per_box?: number;
+  retail_price?: number;
+  contractor_price?: number;
   cost_price?: number;
   image_url?: string;
   external_ref_id?: string;
@@ -1056,20 +1056,51 @@ export async function updateStaffProfile(
   return mapUserProfileRow(data as Record<string, unknown>);
 }
 
+function normalizeCustomerPhoneKey(rawPhone: string): string {
+  const cleaned = rawPhone.replace(/[\s.\-()/]/g, '').trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('+84')) {
+    return `0${cleaned.slice(3)}`;
+  }
+  if (cleaned.startsWith('0084')) {
+    return `0${cleaned.slice(4)}`;
+  }
+  if (cleaned.startsWith('84') && (cleaned.length === 11 || cleaned.length === 12)) {
+    return `0${cleaned.slice(2)}`;
+  }
+  if (/^(?:2\d{9}|[35789]\d{8})$/.test(cleaned)) {
+    return `0${cleaned}`;
+  }
+  return cleaned;
+}
+
+function mergeDefinedFields<T extends object>(prev: T | undefined, next: T): T {
+  const merged = { ...(prev ?? {}) } as Record<string, unknown>;
+  for (const [key, value] of Object.entries(next)) {
+    if (value !== undefined) {
+      merged[key] = value;
+    }
+  }
+  return merged as T;
+}
+
 /**
- * Trưởng chi nhánh import hàng loạt danh mục gạch (tách riêng cost_price sang bảng product_costs).
+ * Trưởng chi nhánh import hàng loạt danh mục gạch (chỉ cập nhật các trường thực sự có trong file, tách riêng cost_price sang bảng product_costs).
  */
 export async function bulkUpsertProducts(rows: BulkProductUpsertInput[]): Promise<TileProduct[]> {
   if (!rows || rows.length === 0) {
     throw new Error('Danh sách sản phẩm cần nhập đang trống.');
   }
 
-  // Khử trùng SKU trong cùng batch để tránh lỗi Postgres ON CONFLICT DO UPDATE hai lần
+  // Khử trùng SKU trong cùng batch nhưng gộp các trường có mặt để tránh ghi đè thiếu dữ liệu
   const dedupedBySku = new Map<string, BulkProductUpsertInput>();
   for (const row of rows) {
     const normalizedSku = row.sku.trim().toUpperCase();
     if (!normalizedSku) continue;
-    dedupedBySku.set(normalizedSku, { ...row, sku: normalizedSku });
+    dedupedBySku.set(
+      normalizedSku,
+      mergeDefinedFields(dedupedBySku.get(normalizedSku), { ...row, sku: normalizedSku })
+    );
   }
 
   const uniqueRows = Array.from(dedupedBySku.values());
@@ -1078,30 +1109,138 @@ export async function bulkUpsertProducts(rows: BulkProductUpsertInput[]): Promis
   }
 
   const supabase = createClient();
-  const productPayloads = uniqueRows.map((row) => ({
-    sku: row.sku,
-    name: row.name.trim(),
-    size_label: row.size_label.trim(),
-    material: row.material?.trim() || 'Porcelain',
-    surface: row.surface?.trim() || 'Bóng kiếng',
-    sqm_per_box: Number(row.sqm_per_box),
-    pieces_per_box: Math.trunc(Number(row.pieces_per_box)),
-    weight_kg_per_box: Number(row.weight_kg_per_box),
-    retail_price: Number(row.retail_price),
-    contractor_price: Number(row.contractor_price),
-    image_url: row.image_url?.trim() || null,
-    external_ref_id: row.external_ref_id?.trim() || null,
-    is_active: row.is_active !== undefined ? row.is_active : true,
-  }));
-
-  const { data: upsertedProducts, error: productsError } = await supabase
+  const { data: existingProducts, error: existingProductsError } = await supabase
     .from('products')
-    .upsert(productPayloads, { onConflict: 'sku' })
     .select('*');
+  throwIfError(existingProductsError, 'Không thể kiểm tra danh mục sản phẩm hiện có');
 
-  throwIfError(productsError, 'Không thể nhập danh mục sản phẩm');
+  const existingBySku = new Map<string, Record<string, unknown>>();
+  for (const record of (existingProducts || []) as Record<string, unknown>[]) {
+    const key = String(record.sku || '').trim().toUpperCase();
+    if (key) {
+      existingBySku.set(key, record);
+    }
+  }
 
-  const productRecords = (upsertedProducts || []) as Record<string, unknown>[];
+  const insertRows: Array<{
+    sku: string;
+    name: string;
+    size_label: string;
+    material: string;
+    surface: string;
+    sqm_per_box: number;
+    pieces_per_box: number;
+    weight_kg_per_box: number;
+    retail_price: number;
+    contractor_price: number;
+    image_url: string | null;
+    external_ref_id: string | null;
+    is_active: boolean;
+  }> = [];
+  const updateTasks: Array<{
+    existing: Record<string, unknown>;
+    patch: Record<string, unknown>;
+  }> = [];
+
+  for (const row of uniqueRows) {
+    const existing = existingBySku.get(row.sku);
+    if (!existing) {
+      const cleanName = row.name?.trim();
+      if (!cleanName) {
+        throw new Error(`Sản phẩm mới "${row.sku}" thiếu tên gạch.`);
+      }
+      const retailPrice = row.retail_price !== undefined ? Number(row.retail_price) : 0;
+      const contractorPrice =
+        row.contractor_price !== undefined ? Number(row.contractor_price) : retailPrice;
+      insertRows.push({
+        sku: row.sku,
+        name: cleanName,
+        size_label: row.size_label?.trim() || 'Chưa rõ',
+        material: row.material?.trim() || 'Porcelain',
+        surface: row.surface?.trim() || 'Bóng kiếng',
+        sqm_per_box: row.sqm_per_box !== undefined ? Number(row.sqm_per_box) : 1.44,
+        pieces_per_box:
+          row.pieces_per_box !== undefined ? Math.trunc(Number(row.pieces_per_box)) : 4,
+        weight_kg_per_box:
+          row.weight_kg_per_box !== undefined ? Number(row.weight_kg_per_box) : 28.5,
+        retail_price: retailPrice,
+        contractor_price: contractorPrice,
+        image_url: row.image_url?.trim() || null,
+        external_ref_id: row.external_ref_id?.trim() || null,
+        is_active: row.is_active !== undefined ? row.is_active : true,
+      });
+      continue;
+    }
+
+    const patch: Record<string, unknown> = {};
+    if (row.name !== undefined && row.name.trim() !== '') {
+      patch.name = row.name.trim();
+    }
+    if (row.size_label !== undefined && row.size_label.trim() !== '') {
+      patch.size_label = row.size_label.trim();
+    }
+    if (row.material !== undefined && row.material.trim() !== '') {
+      patch.material = row.material.trim();
+    }
+    if (row.surface !== undefined && row.surface.trim() !== '') {
+      patch.surface = row.surface.trim();
+    }
+    if (row.sqm_per_box !== undefined) {
+      patch.sqm_per_box = Number(row.sqm_per_box);
+    }
+    if (row.pieces_per_box !== undefined) {
+      patch.pieces_per_box = Math.trunc(Number(row.pieces_per_box));
+    }
+    if (row.weight_kg_per_box !== undefined) {
+      patch.weight_kg_per_box = Number(row.weight_kg_per_box);
+    }
+    if (row.retail_price !== undefined) {
+      patch.retail_price = Number(row.retail_price);
+    }
+    if (row.contractor_price !== undefined) {
+      patch.contractor_price = Number(row.contractor_price);
+    }
+    if (row.image_url !== undefined && row.image_url.trim() !== '') {
+      patch.image_url = row.image_url.trim();
+    }
+    if (row.external_ref_id !== undefined && row.external_ref_id.trim() !== '') {
+      patch.external_ref_id = row.external_ref_id.trim();
+    }
+    if (row.is_active !== undefined) {
+      patch.is_active = row.is_active;
+    }
+
+    updateTasks.push({ existing, patch });
+  }
+
+  const productRecords: Record<string, unknown>[] = [];
+
+  if (insertRows.length > 0) {
+    const { data: insertedProducts, error: insertError } = await supabase
+      .from('products')
+      .insert(insertRows)
+      .select('*');
+    throwIfError(insertError, 'Không thể thêm mới danh mục sản phẩm');
+    productRecords.push(...((insertedProducts || []) as Record<string, unknown>[]));
+  }
+
+  for (const task of updateTasks) {
+    if (Object.keys(task.patch).length === 0) {
+      productRecords.push(task.existing);
+      continue;
+    }
+    const { data: updatedProduct, error: updateError } = await supabase
+      .from('products')
+      .update(task.patch)
+      .eq('id', String(task.existing.id))
+      .select('*')
+      .single();
+    throwIfError(updateError, 'Không thể cập nhật thông tin sản phẩm');
+    if (updatedProduct) {
+      productRecords.push(updatedProduct as Record<string, unknown>);
+    }
+  }
+
   const skuToProductId = new Map<string, string>(
     productRecords.map((p) => [String(p.sku).toUpperCase(), String(p.id)])
   );
@@ -1177,7 +1316,7 @@ export async function bulkUpsertProducts(rows: BulkProductUpsertInput[]): Promis
 
 /**
  * Nhập hàng loạt khách hàng / nhà thầu theo khóa duy nhất (branch_id, phone).
- * Không gửi debt_balance để không làm mất dư nợ hiện tại hoặc vi phạm trigger bảo vệ công nợ.
+ * Cập nhật có chọn lọc các trường được cung cấp (không ghi đè null lên địa chỉ / người phụ trách / mã tham chiếu) và chỉ gán debt_balance = 0 khi tạo mới.
  */
 export async function bulkUpsertCustomers(
   branchId: string,
@@ -1189,9 +1328,12 @@ export async function bulkUpsertCustomers(
 
   const dedupedByPhone = new Map<string, BulkCustomerUpsertInput>();
   for (const row of rows) {
-    const normalizedPhone = row.phone.replace(/\s+/g, '').trim();
+    const normalizedPhone = normalizeCustomerPhoneKey(row.phone);
     if (!normalizedPhone) continue;
-    dedupedByPhone.set(normalizedPhone, { ...row, phone: normalizedPhone });
+    dedupedByPhone.set(
+      normalizedPhone,
+      mergeDefinedFields(dedupedByPhone.get(normalizedPhone), { ...row, phone: normalizedPhone })
+    );
   }
 
   const uniqueRows = Array.from(dedupedByPhone.values());
@@ -1199,31 +1341,105 @@ export async function bulkUpsertCustomers(
     throw new Error('Không có số điện thoại khách hàng hợp lệ để nhập.');
   }
 
-  const payload = uniqueRows.map((row) => {
-    const record: Record<string, unknown> = {
-      branch_id: branchId,
-      name: row.name.trim(),
-      phone: row.phone,
-      address: row.address?.trim() || null,
-      customer_type: row.customer_type || 'homeowner',
-    };
-    if (row.assigned_sales_id !== undefined) {
-      record.assigned_sales_id = row.assigned_sales_id;
-    }
-    if (row.external_ref_id !== undefined) {
-      record.external_ref_id = row.external_ref_id;
-    }
-    return record;
-  });
-
   const supabase = createClient();
-  const { data, error } = await supabase
+  const { data: existingCustomers, error: existingError } = await supabase
     .from('customers')
-    .upsert(payload, { onConflict: 'branch_id,phone' })
-    .select('*');
+    .select('*')
+    .eq('branch_id', branchId);
+  throwIfError(existingError, 'Không thể kiểm tra danh sách khách hàng hiện có');
 
-  throwIfError(error, 'Không thể nhập danh sách khách hàng');
-  return ((data || []) as Record<string, unknown>[]).map(mapCustomerRow);
+  const existingByPhone = new Map<string, Record<string, unknown>>();
+  for (const record of (existingCustomers || []) as Record<string, unknown>[]) {
+    const rawPhone = String(record.phone || '').replace(/\s+/g, '').trim();
+    const normPhone = normalizeCustomerPhoneKey(rawPhone);
+    if (normPhone) existingByPhone.set(normPhone, record);
+    if (rawPhone) existingByPhone.set(rawPhone, record);
+  }
+
+  const insertPayloads: Array<{
+    branch_id: string;
+    name: string;
+    phone: string;
+    address: string | null;
+    customer_type: CustomerType;
+    assigned_sales_id: string | null;
+    external_ref_id: string | null;
+    debt_balance: number;
+  }> = [];
+  const updateTasks: Array<{
+    existing: Record<string, unknown>;
+    patch: Record<string, unknown>;
+  }> = [];
+
+  for (const row of uniqueRows) {
+    const existing = existingByPhone.get(row.phone);
+    if (!existing) {
+      insertPayloads.push({
+        branch_id: branchId,
+        name: row.name.trim(),
+        phone: row.phone,
+        address: row.address?.trim() || null,
+        customer_type: row.customer_type || 'homeowner',
+        assigned_sales_id: row.assigned_sales_id ?? null,
+        external_ref_id: row.external_ref_id?.trim() || null,
+        debt_balance: 0,
+      });
+      continue;
+    }
+
+    const patch: Record<string, unknown> = {};
+    if (row.name !== undefined && row.name.trim() !== '') {
+      patch.name = row.name.trim();
+    }
+    if (row.address !== undefined && row.address !== null && row.address.trim() !== '') {
+      patch.address = row.address.trim();
+    }
+    if (row.customer_type !== undefined) {
+      patch.customer_type = row.customer_type;
+    }
+    if (row.assigned_sales_id !== undefined && row.assigned_sales_id !== null) {
+      patch.assigned_sales_id = row.assigned_sales_id;
+    }
+    if (
+      row.external_ref_id !== undefined &&
+      row.external_ref_id !== null &&
+      row.external_ref_id.trim() !== ''
+    ) {
+      patch.external_ref_id = row.external_ref_id.trim();
+    }
+
+    updateTasks.push({ existing, patch });
+  }
+
+  const resultRows: Record<string, unknown>[] = [];
+
+  if (insertPayloads.length > 0) {
+    const { data: insertedCustomers, error: insertError } = await supabase
+      .from('customers')
+      .insert(insertPayloads)
+      .select('*');
+    throwIfError(insertError, 'Không thể thêm mới danh sách khách hàng');
+    resultRows.push(...((insertedCustomers || []) as Record<string, unknown>[]));
+  }
+
+  for (const task of updateTasks) {
+    if (Object.keys(task.patch).length === 0) {
+      resultRows.push(task.existing);
+      continue;
+    }
+    const { data: updatedCustomer, error: updateError } = await supabase
+      .from('customers')
+      .update(task.patch)
+      .eq('id', String(task.existing.id))
+      .select('*')
+      .single();
+    throwIfError(updateError, 'Không thể cập nhật thông tin khách hàng');
+    if (updatedCustomer) {
+      resultRows.push(updatedCustomer as Record<string, unknown>);
+    }
+  }
+
+  return resultRows.map(mapCustomerRow);
 }
 
 /**

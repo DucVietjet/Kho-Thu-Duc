@@ -41,17 +41,33 @@ export default function LoginPage() {
       return;
     }
     setLoading(true);
-    const supabase = createClient();
-    const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
-    const { error: authError } = await supabase.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        redirectTo: `${window.location.origin}${basePath}/auth/callback`,
-      },
-    });
-    if (authError) {
-      setActionError(authError.message);
-      setLoading(false);
+    let navigating = false;
+    try {
+      const supabase = createClient();
+      const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+      const { data, error: authError } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: `${window.location.origin}${basePath}/auth/callback`,
+        },
+      });
+      if (authError) {
+        setActionError(authError.message);
+        return;
+      }
+      if (data?.url) {
+        navigating = true;
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể khởi tạo đăng nhập Google. Vui lòng thử lại.'
+      );
+    } finally {
+      if (!navigating) {
+        setLoading(false);
+      }
     }
   };
 

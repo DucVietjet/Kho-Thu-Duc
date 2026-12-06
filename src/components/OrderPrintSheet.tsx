@@ -143,10 +143,52 @@ export default function OrderPrintSheet({
     if (!sheetRef.current) return;
     setExportError(null);
     setExportingPng(true);
+    let captureHost: HTMLDivElement | null = null;
     try {
-      const dataUrl = await toPng(sheetRef.current, {
+      const captureWidth = 760;
+      const clone = sheetRef.current.cloneNode(true) as HTMLDivElement;
+      clone.style.width = `${captureWidth}px`;
+      clone.style.maxWidth = `${captureWidth}px`;
+      clone.style.margin = '0';
+
+      clone.querySelectorAll<HTMLElement>('[data-print-table-wrapper]').forEach((el) => {
+        el.style.overflow = 'visible';
+        el.style.overflowX = 'visible';
+      });
+      clone.querySelectorAll<HTMLElement>('[data-print-table]').forEach((el) => {
+        el.style.minWidth = '0';
+        el.style.width = '100%';
+      });
+      clone.querySelectorAll<HTMLElement>('[data-print-header-row]').forEach((el) => {
+        el.style.flexDirection = 'row';
+        el.style.alignItems = 'flex-start';
+      });
+      clone.querySelectorAll<HTMLElement>('[data-print-two-col]').forEach((el) => {
+        el.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
+      });
+      clone.querySelectorAll<HTMLElement>('[data-print-footer-row]').forEach((el) => {
+        el.style.flexDirection = 'row';
+        el.style.alignItems = 'center';
+      });
+
+      captureHost = document.createElement('div');
+      captureHost.style.position = 'fixed';
+      captureHost.style.left = '-10000px';
+      captureHost.style.top = '0';
+      captureHost.style.width = `${captureWidth}px`;
+      captureHost.style.pointerEvents = 'none';
+      captureHost.style.zIndex = '-1';
+      captureHost.appendChild(clone);
+      document.body.appendChild(captureHost);
+
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+
+      const dataUrl = await toPng(clone, {
         cacheBust: true,
         pixelRatio: 2,
+        width: captureWidth,
         backgroundColor: '#ffffff',
       });
       const anchor = document.createElement('a');
@@ -158,6 +200,9 @@ export default function OrderPrintSheet({
     } catch {
       setExportError('Không thể xuất ảnh PNG phiếu đơn hàng. Vui lòng thử lại hoặc dùng nút In phiếu.');
     } finally {
+      if (captureHost && captureHost.parentNode) {
+        captureHost.parentNode.removeChild(captureHost);
+      }
       setExportingPng(false);
     }
   };
@@ -213,7 +258,10 @@ export default function OrderPrintSheet({
             className="printable-sheet bg-white border border-slate-300 rounded-xl p-5 sm:p-6 space-y-5 text-slate-900 max-w-2xl mx-auto"
           >
             {/* Header Chi nhánh + QR đơn hàng */}
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-slate-200 pb-4">
+            <div
+              data-print-header-row
+              className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-slate-200 pb-4"
+            >
               <div className="space-y-1.5 min-w-0">
                 <div className="flex items-center gap-2">
                   <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
@@ -267,7 +315,10 @@ export default function OrderPrintSheet({
             </div>
 
             {/* Thông tin khách hàng & giao nhận */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs">
+            <div
+              data-print-two-col
+              className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs"
+            >
               <div className="space-y-1">
                 <div>
                   <span className="text-slate-500">Khách hàng: </span>
@@ -303,8 +354,14 @@ export default function OrderPrintSheet({
             </div>
 
             {/* Bảng chi tiết gạch & lô màu */}
-            <div className="border border-slate-200 rounded-lg overflow-x-auto print:overflow-visible">
-              <table className="w-full min-w-[560px] print:min-w-0 text-left border-collapse text-xs">
+            <div
+              data-print-table-wrapper
+              className="border border-slate-200 rounded-lg overflow-x-auto print:overflow-visible"
+            >
+              <table
+                data-print-table
+                className="w-full min-w-[560px] print:min-w-0 text-left border-collapse text-xs"
+              >
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
                   <tr>
                     <th className="px-3 py-2.5">Mã SKU & Tên gạch</th>
@@ -361,7 +418,10 @@ export default function OrderPrintSheet({
             </div>
 
             {/* Tổng hợp khối lượng & Thanh toán */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+            <div
+              data-print-two-col
+              className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1"
+            >
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-1.5 font-mono tabular-nums">
                 <div className="flex justify-between">
                   <span className="font-sans text-slate-600">Tổng số lượng:</span>
@@ -404,7 +464,10 @@ export default function OrderPrintSheet({
             </div>
 
             {/* Chân phiếu ký nhận */}
-            <div className="border-t border-slate-200 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-500">
+            <div
+              data-print-footer-row
+              className="border-t border-slate-200 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-500"
+            >
               <span>
                 Quý khách vui lòng kiểm tra đúng mã gạch, lô màu (Shade/Cal) và tình trạng nguyên đai kiện khi nhận hàng.
               </span>

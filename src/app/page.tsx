@@ -106,7 +106,7 @@ export default function BranchOperationsApp() {
 
   const [selectedTab, setSelectedTab] = useState<TabKey | null>(null);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; tone: 'success' | 'warning' } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Modals: Import Excel/PDF, In/Zalo phiếu đơn, In tem QR, Quét QR
@@ -138,8 +138,8 @@ export default function BranchOperationsApp() {
     setQrWarehouseLotSelection(null);
   }, []);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
+  const showToast = useCallback((message: string, tone: 'success' | 'warning' = 'success') => {
+    setToast({ message, tone });
     if (toastTimerRef.current) {
       clearTimeout(toastTimerRef.current);
     }
@@ -290,13 +290,28 @@ export default function BranchOperationsApp() {
     [currentUser]
   );
 
+  const refreshAfterMutation = useCallback(
+    async (successMessage: string) => {
+      try {
+        await refreshSnapshot();
+        showToast(successMessage, 'success');
+      } catch {
+        showToast(
+          `${successMessage} (Chưa tải lại được dữ liệu mới, vui lòng bấm Làm mới)`,
+          'warning'
+        );
+      }
+    },
+    [refreshSnapshot, showToast]
+  );
+
   const handleManualRefresh = async () => {
     setRefreshing(true);
     try {
       await refreshSnapshot();
       showToast('Đã đồng bộ dữ liệu mới nhất từ Supabase.');
     } catch (err) {
-      showToast(formatSupabaseError(err, 'Không thể đồng bộ lại dữ liệu'));
+      showToast(formatSupabaseError(err, 'Không thể đồng bộ lại dữ liệu'), 'warning');
     } finally {
       setRefreshing(false);
     }
@@ -592,8 +607,7 @@ export default function BranchOperationsApp() {
       actorId: currentUser.id,
     });
 
-    await refreshSnapshot();
-    showToast(`Đã tạo đơn ${created.order_code} và giữ kho cho Thủ kho xuất hàng.`);
+    await refreshAfterMutation(`Đã tạo đơn ${created.order_code} và giữ kho cho Thủ kho xuất hàng.`);
   };
 
   const handleCreateAdjustmentRequest = async (input: CreateAdjustmentRequestPayload) => {
@@ -608,8 +622,7 @@ export default function BranchOperationsApp() {
       note: input.note,
       requestedBy: currentUser.id,
     });
-    await refreshSnapshot();
-    showToast('Đã gửi phiếu yêu cầu chờ Trưởng chi nhánh duyệt.');
+    await refreshAfterMutation('Đã gửi phiếu yêu cầu chờ Trưởng chi nhánh duyệt.');
   };
 
   const handleAddExtraToOrder = async (
@@ -628,8 +641,7 @@ export default function BranchOperationsApp() {
     });
 
     const ord = orders.find((o) => o.id === orderId);
-    await refreshSnapshot();
-    showToast(`Đã bổ sung +${cleanBoxes} thùng vào đơn ${ord?.order_code || ''}.`);
+    await refreshAfterMutation(`Đã bổ sung +${cleanBoxes} thùng vào đơn ${ord?.order_code || ''}.`);
   };
 
   const handleRecordBreakage = async (
@@ -652,8 +664,7 @@ export default function BranchOperationsApp() {
     if (error) {
       throw new Error(formatSupabaseError(error, 'Không thể xuất bù bể vỡ'));
     }
-    await refreshSnapshot();
-    showToast(`Đã xuất bù ${Math.trunc(qtyBoxes)} thùng bể vỡ và ghi nhận chi phí.`);
+    await refreshAfterMutation(`Đã xuất bù ${Math.trunc(qtyBoxes)} thùng bể vỡ và ghi nhận chi phí.`);
   };
 
   const handleProcessReturn80 = async (
@@ -688,16 +699,16 @@ export default function BranchOperationsApp() {
     if (error) {
       throw new Error(formatSupabaseError(error, 'Không thể xử lý hoàn hàng 80%'));
     }
-    await refreshSnapshot();
-    showToast(`Đã nhập hoàn +${Math.trunc(qtyBoxes)} thùng, trừ công nợ/hoàn 80% và ghi nhận 20% lợi nhuận.`);
+    await refreshAfterMutation(
+      `Đã nhập hoàn +${Math.trunc(qtyBoxes)} thùng, trừ công nợ/hoàn 80% và ghi nhận 20% lợi nhuận.`
+    );
   };
 
   const handleWarehouseExport = async (orderId: string, driverId: string) => {
     await exportOrderRpc(orderId, currentUser.id, driverId);
-    await refreshSnapshot();
     const ord = orders.find((o) => o.id === orderId);
     const drv = drivers.find((d) => d.id === driverId);
-    showToast(
+    await refreshAfterMutation(
       `Đã xuất kho đơn ${ord?.order_code || ''} và giao cho tài xế ${drv?.full_name || ''}.`
     );
   };
@@ -738,8 +749,7 @@ export default function BranchOperationsApp() {
       sourceType
     );
 
-    await refreshSnapshot();
-    showToast(`Đã nhập +${cleanQty} thùng vào lô ${lot.lot_code}.`);
+    await refreshAfterMutation(`Đã nhập +${cleanQty} thùng vào lô ${lot.lot_code}.`);
   };
 
   const handleStocktakeAdjust = async (
@@ -765,18 +775,16 @@ export default function BranchOperationsApp() {
       reason: reason || (isBreakage ? `Bể vỡ tại kho lô ${lot.lot_code}` : `Kiểm kê thực tế lô ${lot.lot_code}`),
     });
 
-    await refreshSnapshot();
-    if (isBreakage && diff < 0) {
-      showToast(`Đã ghi nhận bể vỡ ${diff} thùng lô ${lot.lot_code} và hạch toán chi phí vận hành.`);
-    } else {
-      showToast(`Đã cập nhật kiểm kê lô ${lot.lot_code} (${diff >= 0 ? `+${diff}` : diff} thùng).`);
-    }
+    await refreshAfterMutation(
+      isBreakage && diff < 0
+        ? `Đã ghi nhận bể vỡ ${diff} thùng lô ${lot.lot_code} và hạch toán chi phí vận hành.`
+        : `Đã cập nhật kiểm kê lô ${lot.lot_code} (${diff >= 0 ? `+${diff}` : diff} thùng).`
+    );
   };
 
   const handleDriverAcceptOrder = async (orderId: string) => {
     await driverAcceptOrderRpc(orderId, currentUser.id);
-    await refreshSnapshot();
-    showToast('Đã nhận đơn đi giao.');
+    await refreshAfterMutation('Đã nhận đơn đi giao.');
   };
 
   const handleDriverPod = async (orderId: string, payload: DriverPodConfirmPayload) => {
@@ -795,14 +803,12 @@ export default function BranchOperationsApp() {
       breakageNote: payload.breakageNote || null,
       capturedAt: payload.capturedAt,
     });
-    await refreshSnapshot();
-    showToast('Đã lưu ảnh POD & cập nhật trạng thái Đã giao hàng.');
+    await refreshAfterMutation('Đã lưu ảnh POD & cập nhật trạng thái Đã giao hàng.');
   };
 
   const handleReviewAdjustmentRequest = async (requestId: string, approved: boolean) => {
     await approveAdjustmentRequestRpc(requestId, currentUser.id, approved);
-    await refreshSnapshot();
-    showToast(
+    await refreshAfterMutation(
       approved
         ? 'Đã duyệt phiếu điều chỉnh và cập nhật tồn kho / tài chính.'
         : 'Đã từ chối phiếu yêu cầu điều chỉnh.'
@@ -819,8 +825,7 @@ export default function BranchOperationsApp() {
       actorId: currentUser.id,
       note: input.note,
     });
-    await refreshSnapshot();
-    showToast(`Đã ghi nhận thu nợ ${formatVnd(input.amount)}.`);
+    await refreshAfterMutation(`Đã ghi nhận thu nợ ${formatVnd(input.amount)}.`);
   };
 
   const handleRecordExpense = async (input: RecordOperatingExpensePayload) => {
@@ -833,14 +838,12 @@ export default function BranchOperationsApp() {
       paymentMethod: input.paymentMethod,
       expenseDate: input.expenseDate,
     });
-    await refreshSnapshot();
-    showToast(`Đã ghi nhận chi phí vận hành ${formatVnd(input.amount)}.`);
+    await refreshAfterMutation(`Đã ghi nhận chi phí vận hành ${formatVnd(input.amount)}.`);
   };
 
   const handleUpdateStaff = async (staffId: string, patch: StaffProfilePatch) => {
     await updateStaffProfile(staffId, patch);
-    await refreshSnapshot();
-    showToast('Đã cập nhật hồ sơ nhân sự chi nhánh.');
+    await refreshAfterMutation('Đã cập nhật hồ sơ nhân sự chi nhánh.');
   };
 
   const openImportForMode = (mode: ImportMode) => {
@@ -1036,15 +1039,21 @@ export default function BranchOperationsApp() {
         <div
           role="status"
           aria-live="polite"
-          className="no-print fixed bottom-20 md:bottom-5 left-4 right-4 sm:left-auto sm:right-5 z-50 bg-slate-900 text-white px-4 py-3 rounded-lg flex items-center gap-2 text-xs border border-slate-700"
+          className={`no-print fixed bottom-20 md:bottom-5 left-4 right-4 sm:left-auto sm:right-5 z-50 bg-slate-900 text-white px-4 py-2.5 rounded-lg flex items-center gap-2 text-xs border ${
+            toast.tone === 'warning' ? 'border-amber-400' : 'border-slate-700'
+          }`}
         >
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
-          <span className="flex-1">{toast}</span>
+          {toast.tone === 'warning' ? (
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+          )}
+          <span className="flex-1">{toast.message}</span>
           <button
             type="button"
             onClick={() => setToast(null)}
             aria-label="Đóng thông báo"
-            className="text-slate-300 hover:text-white cursor-pointer p-1"
+            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-slate-300 hover:text-white cursor-pointer shrink-0"
           >
             <X className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
@@ -1348,8 +1357,7 @@ export default function BranchOperationsApp() {
         currentUserId={currentUser.id}
         initialMode={importModalMode}
         onImportSuccess={async () => {
-          await refreshSnapshot();
-          showToast('Đã nhập dữ liệu từ Excel/PDF lên Supabase thành công.');
+          await refreshAfterMutation('Đã nhập dữ liệu từ Excel/PDF lên Supabase thành công.');
         }}
       />
 

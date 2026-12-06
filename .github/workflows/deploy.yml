@@ -30,6 +30,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npx next typegen && npx tsc --noEmit
+
+      - name: Run unit tests
+        run: npx vitest run
+
       - name: Build static export for GitHub Pages
         env:
           NEXT_PUBLIC_BASE_PATH: /Kho-Thu-Duc

@@ -1374,6 +1374,10 @@ BEGIN
     RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới có quyền xử lý bể vỡ trực tiếp';
   END IF;
 
+  IF p_qty_boxes IS NULL OR p_qty_boxes <= 0 THEN
+    RAISE EXCEPTION 'Số lượng thùng bể vỡ phải lớn hơn 0';
+  END IF;
+
   IF p_order_id IS NOT NULL THEN
     SELECT * INTO v_order
     FROM public.orders
@@ -1457,6 +1461,14 @@ BEGIN
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới có quyền xử lý hoàn hàng trực tiếp';
+  END IF;
+
+  IF p_qty_boxes IS NULL OR p_qty_boxes <= 0 THEN
+    RAISE EXCEPTION 'Số lượng thùng hoàn phải lớn hơn 0';
+  END IF;
+
+  IF p_unit_price IS NULL OR p_unit_price < 0 THEN
+    RAISE EXCEPTION 'Đơn giá hoàn hàng không hợp lệ';
   END IF;
 
   SELECT * INTO v_order
@@ -1565,6 +1577,15 @@ DECLARE
   v_customer_id UUID;
   v_remaining NUMERIC(15, 2) := 0;
   v_method TEXT;
+  v_unpaid_order_ids UUID[] := ARRAY[]::UUID[];
+  v_unpaid_order_amounts NUMERIC[] := ARRAY[]::NUMERIC[];
+  v_order_rem NUMERIC(15, 2) := 0;
+  v_total_unpaid_orders NUMERIC(15, 2) := 0;
+  v_max_collectible NUMERIC(15, 2) := 0;
+  v_alloc_remaining NUMERIC(15, 2) := 0;
+  v_alloc NUMERIC(15, 2) := 0;
+  v_allocations JSONB := '[]'::JSONB;
+  v_idx INTEGER;
 BEGIN
   IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
     RAISE EXCEPTION 'Không khớp danh tính người thu công nợ';
@@ -1623,14 +1644,56 @@ BEGIN
     SET paid_amount = COALESCE(paid_amount, 0) + p_amount,
         updated_at = now()
     WHERE id = p_order_id;
+
+    v_allocations := jsonb_build_array(
+      jsonb_build_object(
+        'order_id', p_order_id,
+        'allocated_amount', p_amount
+      )
+    );
+
+    IF v_customer_id IS NOT NULL THEN
+      SELECT * INTO v_customer
+      FROM public.customers
+      WHERE id = v_customer_id AND branch_id = p_branch_id
+      FOR UPDATE;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Không tìm thấy khách hàng thuộc chi nhánh';
+      END IF;
+
+      PERFORM set_config('app.allow_debt_mutation', '1', true);
+      UPDATE public.customers
+      SET debt_balance = GREATEST(0, COALESCE(debt_balance, 0) - p_amount)
+      WHERE id = v_customer_id;
+      PERFORM set_config('app.allow_debt_mutation', '0', true);
+    END IF;
   ELSE
     IF p_customer_id IS NULL THEN
       RAISE EXCEPTION 'Cần chỉ định đơn hàng hoặc khách hàng để thu nợ';
     END IF;
     v_customer_id := p_customer_id;
-  END IF;
 
-  IF v_customer_id IS NOT NULL THEN
+    -- Khóa các đơn chưa thu đủ theo thứ tự FIFO (created_at ASC, id ASC) trước khi khóa khách hàng để đồng bộ thứ tự khóa
+    FOR v_order IN
+      SELECT id, total_amount, paid_amount
+      FROM public.orders
+      WHERE branch_id = p_branch_id
+        AND customer_id = v_customer_id
+        AND status::text IN ('dispatched', 'in_transit', 'delivered')
+        AND COALESCE(total_amount, 0) > COALESCE(paid_amount, 0)
+        AND (v_actor.role <> 'sales' OR sales_id = p_actor_id)
+      ORDER BY created_at ASC, id ASC
+      FOR UPDATE
+    LOOP
+      v_order_rem := GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0));
+      IF v_order_rem > 0 THEN
+        v_unpaid_order_ids := array_append(v_unpaid_order_ids, v_order.id);
+        v_unpaid_order_amounts := array_append(v_unpaid_order_amounts, v_order_rem);
+        v_total_unpaid_orders := v_total_unpaid_orders + v_order_rem;
+      END IF;
+    END LOOP;
+
     SELECT * INTO v_customer
     FROM public.customers
     WHERE id = v_customer_id AND branch_id = p_branch_id
@@ -1640,12 +1703,40 @@ BEGIN
       RAISE EXCEPTION 'Không tìm thấy khách hàng thuộc chi nhánh';
     END IF;
 
-    IF v_actor.role = 'sales' AND p_order_id IS NULL AND v_customer.assigned_sales_id IS DISTINCT FROM p_actor_id THEN
+    IF v_actor.role = 'sales' AND v_customer.assigned_sales_id IS DISTINCT FROM p_actor_id THEN
       RAISE EXCEPTION 'NVKD chỉ được thu nợ khách hàng do mình phụ trách';
     END IF;
 
-    IF p_order_id IS NULL AND p_amount > COALESCE(v_customer.debt_balance, 0) THEN
-      RAISE EXCEPTION 'Số tiền thu (%) vượt quá dư nợ khách hàng (%)', p_amount, COALESCE(v_customer.debt_balance, 0);
+    IF v_actor.role = 'sales' THEN
+      v_max_collectible := v_total_unpaid_orders;
+    ELSE
+      v_max_collectible := GREATEST(COALESCE(v_customer.debt_balance, 0), v_total_unpaid_orders);
+    END IF;
+
+    IF p_amount > v_max_collectible THEN
+      RAISE EXCEPTION 'Số tiền thu (%) vượt quá dư nợ có thể thu (%)', p_amount, v_max_collectible;
+    END IF;
+
+    v_alloc_remaining := p_amount;
+    IF array_length(v_unpaid_order_ids, 1) IS NOT NULL THEN
+      FOR v_idx IN 1..array_length(v_unpaid_order_ids, 1) LOOP
+        EXIT WHEN v_alloc_remaining <= 0;
+        v_alloc := LEAST(v_alloc_remaining, v_unpaid_order_amounts[v_idx]);
+        IF v_alloc > 0 THEN
+          UPDATE public.orders
+          SET paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_alloc),
+              updated_at = now()
+          WHERE id = v_unpaid_order_ids[v_idx];
+
+          v_alloc_remaining := v_alloc_remaining - v_alloc;
+          v_allocations := v_allocations || jsonb_build_array(
+            jsonb_build_object(
+              'order_id', v_unpaid_order_ids[v_idx],
+              'allocated_amount', v_alloc
+            )
+          );
+        END IF;
+      END LOOP;
     END IF;
 
     PERFORM set_config('app.allow_debt_mutation', '1', true);
@@ -1682,7 +1773,8 @@ BEGIN
       'order_id', p_order_id,
       'customer_id', v_customer_id,
       'amount', p_amount,
-      'payment_method', v_method
+      'payment_method', v_method,
+      'allocated_orders', v_allocations
     ),
     COALESCE(NULLIF(TRIM(COALESCE(p_note, '')), ''), 'Ghi nhận thu công nợ khách hàng')
   );
@@ -1871,6 +1963,10 @@ BEGIN
         v_tx_type := v_add_tx_type;
       ELSE
         v_new_qty := v_qty;
+        IF v_new_qty < v_lot.qty_reserved THEN
+          RAISE EXCEPTION 'Số lượng tồn mới (%) nhỏ hơn số đang giữ đơn (%) cho lô %',
+            v_new_qty, v_lot.qty_reserved, v_lot_code;
+        END IF;
         v_delta := v_qty - v_lot.qty_on_hand;
         v_tx_type := 'stocktake_adjust';
       END IF;

@@ -337,6 +337,78 @@ describe('mapProductImportRows', () => {
     expect(result.rows[4].status).toBe('error');
     expect(result.rows[4].errors.join(' ')).toMatch(/mã lô/i);
   });
+
+  it('keeps omitted price, spec, and URL fields undefined on partial updates for existing SKUs while applying defaults only to new SKUs', () => {
+    const rawRows: RawRow[] = [
+      {
+        'Mã SKU': 'G3060-VM01',
+        'Mã lô': 'LOT-26A1',
+        'Tone màu': 'Tone S2',
+        'Số lượng': 35,
+      },
+      {
+        'Mã SKU': 'G6060-DA02',
+        'Tên gạch': 'Gạch Đá Xám 60x60 (Đổi giá)',
+        'Giá lẻ': '360.000',
+      },
+      {
+        'Mã SKU': 'G9090-NEW',
+        'Tên gạch': 'Gạch Mới 90x90',
+        'Giá lẻ': '550.000',
+      },
+    ];
+
+    const result = mapProductImportRows(rawRows, new Set(['G3060-VM01', 'G6060-DA02']), true);
+
+    expect(result.summary).toEqual({
+      total: 3,
+      createCount: 1,
+      updateCount: 2,
+      errorCount: 0,
+    });
+
+    const lotOnlyUpdate = result.rows[0];
+    expect(lotOnlyUpdate.status).toBe('update');
+    expect(lotOnlyUpdate.data.sku).toBe('G3060-VM01');
+    expect(lotOnlyUpdate.data.lot_code).toBe('LOT-26A1');
+    expect(lotOnlyUpdate.data.shade_tone).toBe('Tone S2');
+    expect(lotOnlyUpdate.data.qty).toBe(35);
+    expect(lotOnlyUpdate.data.name).toBeUndefined();
+    expect(lotOnlyUpdate.data.size_label).toBeUndefined();
+    expect(lotOnlyUpdate.data.material).toBeUndefined();
+    expect(lotOnlyUpdate.data.surface).toBeUndefined();
+    expect(lotOnlyUpdate.data.sqm_per_box).toBeUndefined();
+    expect(lotOnlyUpdate.data.pieces_per_box).toBeUndefined();
+    expect(lotOnlyUpdate.data.weight_kg_per_box).toBeUndefined();
+    expect(lotOnlyUpdate.data.retail_price).toBeUndefined();
+    expect(lotOnlyUpdate.data.contractor_price).toBeUndefined();
+    expect(lotOnlyUpdate.data.cost_price).toBeUndefined();
+    expect(lotOnlyUpdate.data.image_url).toBeUndefined();
+    expect(lotOnlyUpdate.data.external_ref_id).toBeUndefined();
+
+    const priceOnlyUpdate = result.rows[1];
+    expect(priceOnlyUpdate.status).toBe('update');
+    expect(priceOnlyUpdate.data.name).toBe('Gạch Đá Xám 60x60 (Đổi giá)');
+    expect(priceOnlyUpdate.data.retail_price).toBe(360000);
+    expect(priceOnlyUpdate.data.contractor_price).toBeUndefined();
+    expect(priceOnlyUpdate.data.size_label).toBeUndefined();
+    expect(priceOnlyUpdate.data.weight_kg_per_box).toBeUndefined();
+    expect(priceOnlyUpdate.data.sqm_per_box).toBeUndefined();
+    expect(priceOnlyUpdate.data.pieces_per_box).toBeUndefined();
+    expect(priceOnlyUpdate.data.material).toBeUndefined();
+    expect(priceOnlyUpdate.data.surface).toBeUndefined();
+
+    const newCreate = result.rows[2];
+    expect(newCreate.status).toBe('create');
+    expect(newCreate.data.size_label).toBe('90x90');
+    expect(newCreate.data.material).toBe('Porcelain');
+    expect(newCreate.data.surface).toBe('Bóng kiếng');
+    expect(newCreate.data.sqm_per_box).toBe(1.44);
+    expect(newCreate.data.pieces_per_box).toBe(4);
+    expect(newCreate.data.weight_kg_per_box).toBe(28.5);
+    expect(newCreate.data.retail_price).toBe(550000);
+    expect(newCreate.data.contractor_price).toBe(550000);
+  });
 });
 
 describe('mapCustomerImportRows', () => {
@@ -435,6 +507,36 @@ describe('mapCustomerImportRows', () => {
     expect(result.rows[3].status).toBe('error');
     expect(result.rows[4].status).toBe('error');
     expect(result.validRows).toHaveLength(1);
+  });
+
+  it('keeps omitted address, external_ref_id, and blank customer_type undefined on existing customer updates', () => {
+    const rawRows: RawRow[] = [
+      {
+        'Tên khách hàng': 'Anh Minh (Sửa tên)',
+        'Số điện thoại': '0909 888 777',
+      },
+      {
+        'Tên khách hàng': 'Khách Mới',
+        'Số điện thoại': '0987654321',
+      },
+    ];
+
+    const result = mapCustomerImportRows(rawRows, new Set(['0909888777']));
+
+    expect(result.summary).toEqual({
+      total: 2,
+      createCount: 1,
+      updateCount: 1,
+      errorCount: 0,
+    });
+    expect(result.rows[0].status).toBe('update');
+    expect(result.rows[0].data.address).toBeUndefined();
+    expect(result.rows[0].data.external_ref_id).toBeUndefined();
+    expect(result.rows[0].data.customer_type).toBeUndefined();
+
+    expect(result.rows[1].status).toBe('create');
+    expect(result.rows[1].data.address).toBeUndefined();
+    expect(result.rows[1].data.customer_type).toBe('homeowner');
   });
 });
 

@@ -17,7 +17,7 @@ export interface ProductImportRow extends BulkProductUpsertInput {
 }
 
 export interface CustomerImportRow extends BulkCustomerUpsertInput {
-  customer_type: CustomerType;
+  customer_type?: CustomerType;
 }
 
 export interface ImportPreviewRow<T> {
@@ -635,10 +635,11 @@ export function mapProductImportRows(
     const lookup = buildNormalizedRowLookup(raw);
 
     const sku = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.sku)).toUpperCase();
+    const isExistingSku = Boolean(sku && normalizedExistingSkus.has(sku));
     const name = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.name));
     const rawSize = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.size_label));
-    const material = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.material)) || 'Porcelain';
-    const surface = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.surface)) || 'Bóng kiếng';
+    const rawMaterial = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.material));
+    const rawSurface = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.surface));
     const lotCode = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.lot_code)).toUpperCase();
     const shadeTone = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.shade_tone));
 
@@ -658,49 +659,44 @@ export function mapProductImportRows(
       }
     }
 
-    if (!name) {
+    if (!isExistingSku && !name) {
       errors.push('Thiếu tên gạch');
     }
 
-    const sqmPerBox =
-      readOptionalValidatedNumber(
-        lookup,
-        PRODUCT_FIELD_ALIASES.sqm_per_box,
-        { positiveOnly: true, errorMessage: 'm2/thùng phải là số lớn hơn 0' },
-        errors
-      ) ?? 1.44;
+    const parsedSqmPerBox = readOptionalValidatedNumber(
+      lookup,
+      PRODUCT_FIELD_ALIASES.sqm_per_box,
+      { positiveOnly: true, errorMessage: 'm2/thùng phải là số lớn hơn 0' },
+      errors
+    );
 
-    const piecesPerBox =
-      readOptionalValidatedNumber(
-        lookup,
-        PRODUCT_FIELD_ALIASES.pieces_per_box,
-        { positiveOnly: true, integer: true, errorMessage: 'Viên/thùng phải là số nguyên lớn hơn 0' },
-        errors
-      ) ?? 4;
+    const parsedPiecesPerBox = readOptionalValidatedNumber(
+      lookup,
+      PRODUCT_FIELD_ALIASES.pieces_per_box,
+      { positiveOnly: true, integer: true, errorMessage: 'Viên/thùng phải là số nguyên lớn hơn 0' },
+      errors
+    );
 
-    const weightKgPerBox =
-      readOptionalValidatedNumber(
-        lookup,
-        PRODUCT_FIELD_ALIASES.weight_kg_per_box,
-        { positiveOnly: true, errorMessage: 'Kg/thùng phải là số lớn hơn 0' },
-        errors
-      ) ?? 28.5;
+    const parsedWeightKgPerBox = readOptionalValidatedNumber(
+      lookup,
+      PRODUCT_FIELD_ALIASES.weight_kg_per_box,
+      { positiveOnly: true, errorMessage: 'Kg/thùng phải là số lớn hơn 0' },
+      errors
+    );
 
-    const retailPrice =
-      readOptionalValidatedNumber(
-        lookup,
-        PRODUCT_FIELD_ALIASES.retail_price,
-        { errorMessage: 'Giá lẻ không hợp lệ hoặc bị âm' },
-        errors
-      ) ?? 0;
+    const parsedRetailPrice = readOptionalValidatedNumber(
+      lookup,
+      PRODUCT_FIELD_ALIASES.retail_price,
+      { errorMessage: 'Giá lẻ không hợp lệ hoặc bị âm' },
+      errors
+    );
 
-    const contractorPrice =
-      readOptionalValidatedNumber(
-        lookup,
-        PRODUCT_FIELD_ALIASES.contractor_price,
-        { errorMessage: 'Giá thợ không hợp lệ hoặc bị âm' },
-        errors
-      ) ?? retailPrice;
+    const parsedContractorPrice = readOptionalValidatedNumber(
+      lookup,
+      PRODUCT_FIELD_ALIASES.contractor_price,
+      { errorMessage: 'Giá thợ không hợp lệ hoặc bị âm' },
+      errors
+    );
 
     const costPrice = allowCostPrice
       ? readOptionalValidatedNumber(
@@ -729,18 +725,36 @@ export function mapProductImportRows(
     const imageUrl = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.image_url));
     const externalRefId = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.external_ref_id));
 
-    const data: ProductImportRow = {
-      sku,
-      name,
-      size_label: rawSize || extractSizeLabelFromName(name),
-      material,
-      surface,
-      sqm_per_box: sqmPerBox,
-      pieces_per_box: piecesPerBox,
-      weight_kg_per_box: weightKgPerBox,
-      retail_price: retailPrice,
-      contractor_price: contractorPrice,
-    };
+    // Chỉ điền giá trị mặc định cho SKU tạo mới; SKU đã tồn tại giữ undefined ở các cột vắng mặt để tránh ghi đè dữ liệu thật.
+    const data: ProductImportRow = isExistingSku
+      ? {
+          sku,
+          ...(name ? { name } : {}),
+          ...(rawSize ? { size_label: rawSize } : {}),
+          ...(rawMaterial ? { material: rawMaterial } : {}),
+          ...(rawSurface ? { surface: rawSurface } : {}),
+          ...(parsedSqmPerBox !== undefined ? { sqm_per_box: parsedSqmPerBox } : {}),
+          ...(parsedPiecesPerBox !== undefined ? { pieces_per_box: parsedPiecesPerBox } : {}),
+          ...(parsedWeightKgPerBox !== undefined
+            ? { weight_kg_per_box: parsedWeightKgPerBox }
+            : {}),
+          ...(parsedRetailPrice !== undefined ? { retail_price: parsedRetailPrice } : {}),
+          ...(parsedContractorPrice !== undefined
+            ? { contractor_price: parsedContractorPrice }
+            : {}),
+        }
+      : {
+          sku,
+          name,
+          size_label: rawSize || extractSizeLabelFromName(name),
+          material: rawMaterial || 'Porcelain',
+          surface: rawSurface || 'Bóng kiếng',
+          sqm_per_box: parsedSqmPerBox ?? 1.44,
+          pieces_per_box: parsedPiecesPerBox ?? 4,
+          weight_kg_per_box: parsedWeightKgPerBox ?? 28.5,
+          retail_price: parsedRetailPrice ?? 0,
+          contractor_price: parsedContractorPrice ?? parsedRetailPrice ?? 0,
+        };
 
     if (allowCostPrice && costPrice !== undefined) {
       data.cost_price = costPrice;
@@ -762,7 +776,7 @@ export function mapProductImportRows(
     }
 
     const status: ImportRowStatus =
-      errors.length > 0 ? 'error' : normalizedExistingSkus.has(sku) ? 'update' : 'create';
+      errors.length > 0 ? 'error' : isExistingSku ? 'update' : 'create';
 
     return {
       rowIndex,
@@ -797,8 +811,14 @@ export function mapCustomerImportRows(
 
     const name = stringifyValue(pickField(lookup, CUSTOMER_FIELD_ALIASES.name));
     const normalizedPhone = normalizeVietnamPhone(pickField(lookup, CUSTOMER_FIELD_ALIASES.phone));
+    const isExistingPhone = Boolean(normalizedPhone && normalizedExistingPhones.has(normalizedPhone));
     const address = stringifyValue(pickField(lookup, CUSTOMER_FIELD_ALIASES.address));
-    const customerType = mapCustomerType(pickField(lookup, CUSTOMER_FIELD_ALIASES.customer_type));
+    const rawCustomerType = pickField(lookup, CUSTOMER_FIELD_ALIASES.customer_type);
+    const customerType = !isBlankValue(rawCustomerType)
+      ? mapCustomerType(rawCustomerType)
+      : isExistingPhone
+        ? undefined
+        : 'homeowner';
     const externalRefId = stringifyValue(pickField(lookup, CUSTOMER_FIELD_ALIASES.external_ref_id));
 
     if (!name) {
@@ -820,8 +840,10 @@ export function mapCustomerImportRows(
     const data: CustomerImportRow = {
       name,
       phone: normalizedPhone,
-      customer_type: customerType,
     };
+    if (customerType !== undefined) {
+      data.customer_type = customerType;
+    }
     if (address) {
       data.address = address;
     }
@@ -830,7 +852,7 @@ export function mapCustomerImportRows(
     }
 
     const status: ImportRowStatus =
-      errors.length > 0 ? 'error' : normalizedExistingPhones.has(normalizedPhone) ? 'update' : 'create';
+      errors.length > 0 ? 'error' : isExistingPhone ? 'update' : 'create';
 
     return {
       rowIndex,
