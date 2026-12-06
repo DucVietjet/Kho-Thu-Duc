@@ -3,9 +3,11 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
+  AdjustmentRequest,
   AuditLog,
   BranchExpense,
   CashflowTransaction,
+  Customer,
   InventoryTransaction,
   Order,
   ROLE_LABELS,
@@ -26,26 +28,70 @@ import {
   DEMO_RETURNS,
   DEMO_STAFF,
   INITIAL_INVENTORY_TXS,
+  formatVND,
 } from '@/lib/demo-data';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
-import SalesOrderWorkspace from '@/components/SalesOrderWorkspace';
+import SalesOrderWorkspace, {
+  type CreateAdjustmentRequestPayload,
+  type CreateSalesOrderPayload,
+} from '@/components/SalesOrderWorkspace';
+import DebtWorkspace, { type CollectDebtPayload } from '@/components/DebtWorkspace';
 import WarehouseWorkspace from '@/components/WarehouseWorkspace';
 import DriverPodWorkspace, {
   type DriverPodConfirmPayload,
 } from '@/components/DriverPodWorkspace';
-import ManagerReportWorkspace from '@/components/ManagerReportWorkspace';
+import ManagerReportWorkspace, {
+  type RecordOperatingExpensePayload,
+} from '@/components/ManagerReportWorkspace';
 import {
   Layers,
   ShoppingCart,
   Warehouse,
   Truck,
   BarChart3,
+  Wallet,
   LogOut,
   CheckCircle2,
   Clock,
 } from 'lucide-react';
 
-type TabKey = 'sales' | 'warehouse' | 'driver' | 'manager_report';
+type TabKey = 'sales' | 'debt' | 'warehouse' | 'driver' | 'manager_report';
+
+const INITIAL_DEMO_CUSTOMERS: Customer[] = [
+  {
+    id: 'cust-1',
+    branch_id: DEMO_BRANCH.id,
+    name: 'Anh Minh (Thầu xây dựng)',
+    phone: '0909888777',
+    address: '88 Nguyễn Thị Thập, Q.7, TP.HCM',
+    customer_type: 'contractor',
+    assigned_sales_id: 'u-sales-1',
+    debt_balance: 0,
+    created_at: '2026-11-15T08:00:00Z',
+  },
+  {
+    id: 'cust-2',
+    branch_id: DEMO_BRANCH.id,
+    name: 'Chị Hương (Chủ nhà)',
+    phone: '0918222333',
+    address: '12 Lê Văn Lương, Nhà Bè, TP.HCM',
+    customer_type: 'homeowner',
+    assigned_sales_id: 'u-sales-2',
+    debt_balance: 0,
+    created_at: '2026-11-20T09:00:00Z',
+  },
+  {
+    id: 'cust-3',
+    branch_id: DEMO_BRANCH.id,
+    name: 'KTS Hoàng Tuấn (Thiết kế)',
+    phone: '0938555666',
+    address: '45 Thảo Điền, TP. Thủ Đức, TP.HCM',
+    customer_type: 'designer',
+    assigned_sales_id: 'u-sales-1',
+    debt_balance: 0,
+    created_at: '2026-11-25T10:00:00Z',
+  },
+];
 
 export default function BranchOperationsApp() {
   const router = useRouter();
@@ -56,7 +102,9 @@ export default function BranchOperationsApp() {
 
   const [products] = useState<TileProduct[]>(DEMO_PRODUCTS);
   const [lots, setLots] = useState<TileLot[]>(DEMO_LOTS);
+  const [customers, setCustomers] = useState<Customer[]>(INITIAL_DEMO_CUSTOMERS);
   const [orders, setOrders] = useState<Order[]>(DEMO_ORDERS);
+  const [adjustmentRequests, setAdjustmentRequests] = useState<AdjustmentRequest[]>([]);
   const [inventoryTxs, setInventoryTxs] = useState<InventoryTransaction[]>(INITIAL_INVENTORY_TXS);
   const [expenses, setExpenses] = useState<BranchExpense[]>(DEMO_EXPENSES);
   const [returns, setReturns] = useState<ReturnRecord[]>(DEMO_RETURNS);
@@ -171,12 +219,56 @@ export default function BranchOperationsApp() {
     return acc;
   }, {});
 
-  const handleCreateOrder = (newOrder: Omit<Order, 'id' | 'order_code' | 'created_at'>) => {
+  const handleCreateOrder = (payload: CreateSalesOrderPayload) => {
     const orderCode = `DH-2612-${String(orders.length + 10).padStart(3, '0')}`;
+    const orderId = `ord-${Date.now()}`;
+    const builtItems = payload.items.map((item, idx) => {
+      const prod = products.find((p) => p.id === item.product_id);
+      const lineTotal = item.qty_boxes * item.unit_price;
+      return {
+        id: `oi-${Date.now()}-${idx}`,
+        order_id: orderId,
+        product_id: item.product_id,
+        lot_id: item.lot_id,
+        qty_boxes: item.qty_boxes,
+        unit_price: item.unit_price,
+        line_total: lineTotal,
+        item_type: 'normal' as const,
+        weight_kg: item.qty_boxes * (prod?.weight_kg_per_box || 0),
+      };
+    });
+
+    const totalAmount = builtItems.reduce((s, i) => s + i.line_total, 0);
+    const totalWeightKg = builtItems.reduce((s, i) => s + i.weight_kg, 0);
+
     const created: Order = {
-      ...newOrder,
-      id: `ord-${Date.now()}`,
+      id: orderId,
+      branch_id: currentUser.branch_id,
       order_code: orderCode,
+      customer_id: payload.customerId ?? undefined,
+      customer_name: payload.customerName,
+      customer_phone: payload.customerPhone,
+      delivery_address: payload.deliveryAddress,
+      sales_id: currentUser.id,
+      sales_name: currentUser.full_name,
+      status: 'pending_warehouse',
+      source: payload.source,
+      zalo_raw_message: payload.zaloRawMessage,
+      total_amount: totalAmount,
+      deposit_amount: payload.depositAmount,
+      paid_amount: payload.depositAmount,
+      total_weight_kg: totalWeightKg,
+      notes: payload.notes,
+      items: builtItems.map((i) => ({
+        id: i.id,
+        order_id: i.order_id,
+        product_id: i.product_id,
+        lot_id: i.lot_id,
+        qty_boxes: i.qty_boxes,
+        unit_price: i.unit_price,
+        line_total: i.line_total,
+        item_type: i.item_type,
+      })),
       created_at: new Date().toISOString(),
     };
     setOrders((prev) => [created, ...prev]);
@@ -184,30 +276,59 @@ export default function BranchOperationsApp() {
     // Giữ kho (Reserved) theo lô khi lên đơn
     setLots((prev) =>
       prev.map((lot) => {
-        const addedQty = newOrder.items
+        const addedQty = payload.items
           .filter((i) => i.lot_id === lot.id)
           .reduce((s, i) => s + i.qty_boxes, 0);
         return addedQty > 0 ? { ...lot, qty_reserved: lot.qty_reserved + addedQty } : lot;
       })
     );
 
-    if (newOrder.deposit_amount > 0) {
+    if (payload.depositAmount > 0) {
       setCashflow((prev) => [
         {
           id: `cf-${Date.now()}`,
           branch_id: currentUser.branch_id,
           direction: 'in',
           category: 'order_deposit',
-          payment_method: 'bank_transfer',
-          amount: newOrder.deposit_amount,
+          payment_method: payload.depositPaymentMethod,
+          amount: payload.depositAmount,
           order_id: created.id,
-          note: `Khách cọc đơn ${orderCode} (${newOrder.customer_name})`,
+          customer_id: payload.customerId ?? undefined,
+          collected_by: currentUser.id,
+          note: `Khách cọc đơn ${orderCode} (${payload.customerName})`,
           tx_date: new Date().toISOString().slice(0, 10),
         },
         ...prev,
       ]);
     }
     showToast(`Đã tạo đơn ${orderCode} và giữ kho cho Thủ kho xuất hàng.`);
+  };
+
+  const handleCreateAdjustmentRequest = (input: CreateAdjustmentRequestPayload) => {
+    const ord = orders.find((o) => o.id === input.orderId);
+    const prod = products.find((p) => p.id === input.productId);
+    const lot = lots.find((l) => l.id === input.lotId);
+    const newReq: AdjustmentRequest = {
+      id: `adj-${Date.now()}`,
+      branch_id: currentUser.branch_id,
+      order_id: input.orderId,
+      order_code: ord?.order_code,
+      product_id: input.productId,
+      product_sku: prod?.sku,
+      product_name: prod?.name,
+      lot_id: input.lotId,
+      lot_code: lot?.lot_code,
+      request_type: input.requestType,
+      qty_boxes: input.qtyBoxes,
+      unit_price: input.unitPrice,
+      note: input.note,
+      status: 'pending',
+      requested_by: currentUser.id,
+      requested_by_name: currentUser.full_name,
+      created_at: new Date().toISOString(),
+    };
+    setAdjustmentRequests((prev) => [newReq, ...prev]);
+    showToast('Đã gửi phiếu yêu cầu chờ Trưởng chi nhánh duyệt.');
   };
 
   const handleAddExtraToOrder = (
@@ -560,6 +681,135 @@ export default function BranchOperationsApp() {
     showToast('Đã lưu ảnh POD & cập nhật trạng thái Đã giao hàng.');
   };
 
+  const handleReviewAdjustmentRequest = (requestId: string, approved: boolean) => {
+    const req = adjustmentRequests.find((r) => r.id === requestId);
+    if (!req || req.status !== 'pending') return;
+
+    setAdjustmentRequests((prev) =>
+      prev.map((r) =>
+        r.id === requestId
+          ? {
+              ...r,
+              status: approved ? 'approved' : 'rejected',
+              reviewed_by: currentUser.id,
+              reviewed_by_name: currentUser.full_name,
+              reviewed_at: new Date().toISOString(),
+            }
+          : r
+      )
+    );
+
+    if (!approved) {
+      showToast('Đã từ chối phiếu yêu cầu điều chỉnh.');
+      return;
+    }
+
+    if (req.request_type === 'breakage_replace') {
+      handleRecordBreakage(
+        req.order_id,
+        req.product_id,
+        req.lot_id,
+        req.qty_boxes,
+        req.note || 'Duyệt xuất bù bể vỡ'
+      );
+    } else {
+      handleProcessReturn80(
+        req.order_id,
+        req.product_id,
+        req.lot_id,
+        req.qty_boxes,
+        req.note || 'Duyệt hoàn hàng 80%'
+      );
+    }
+  };
+
+  const handleCollectDebt = (input: CollectDebtPayload) => {
+    if (input.orderId) {
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === input.orderId
+            ? { ...o, paid_amount: Math.min(o.total_amount, o.paid_amount + input.amount) }
+            : o
+        )
+      );
+    }
+    if (input.customerId) {
+      setCustomers((prev) =>
+        prev.map((c) =>
+          c.id === input.customerId
+            ? { ...c, debt_balance: Math.max(0, c.debt_balance - input.amount) }
+            : c
+        )
+      );
+    }
+    setCashflow((prev) => [
+      {
+        id: `cf-${Date.now()}`,
+        branch_id: currentUser.branch_id,
+        direction: 'in',
+        category: 'debt_collection',
+        payment_method: input.paymentMethod,
+        amount: input.amount,
+        order_id: input.orderId ?? undefined,
+        customer_id: input.customerId ?? undefined,
+        collected_by: currentUser.id,
+        note: input.note || 'Thu công nợ khách hàng',
+        tx_date: new Date().toISOString().slice(0, 10),
+      },
+      ...prev,
+    ]);
+    setAuditLogs((prev) => [
+      {
+        id: `log-${Date.now()}`,
+        actor_name: currentUser.full_name,
+        action: 'COLLECT_CUSTOMER_DEBT',
+        reason: input.note || `Thu công nợ ${formatVND(input.amount)}`,
+        created_at: new Date().toISOString(),
+      },
+      ...prev,
+    ]);
+    showToast(`Đã ghi nhận thu nợ ${formatVND(input.amount)}.`);
+  };
+
+  const handleRecordExpense = (input: RecordOperatingExpensePayload) => {
+    setExpenses((prev) => [
+      {
+        id: `exp-${Date.now()}`,
+        branch_id: currentUser.branch_id,
+        expense_type: input.expenseType,
+        amount: input.amount,
+        description: input.description,
+        created_by: currentUser.id,
+        expense_date: input.expenseDate,
+      },
+      ...prev,
+    ]);
+    setCashflow((prev) => [
+      {
+        id: `cf-${Date.now()}`,
+        branch_id: currentUser.branch_id,
+        direction: 'out',
+        category: 'operating_expense',
+        payment_method: input.paymentMethod,
+        amount: input.amount,
+        note: input.description,
+        tx_date: input.expenseDate,
+      },
+      ...prev,
+    ]);
+    setAuditLogs((prev) => [
+      {
+        id: `log-${Date.now()}`,
+        actor_name: currentUser.full_name,
+        action: 'RECORD_OPERATING_EXPENSE',
+        reason: `${input.description} (${formatVND(input.amount)})`,
+        created_at: new Date().toISOString(),
+      },
+      ...prev,
+    ]);
+    showToast(`Đã ghi nhận chi phí vận hành ${formatVND(input.amount)}.`);
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-100">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-40">
@@ -604,6 +854,20 @@ export default function BranchOperationsApp() {
             >
               <ShoppingCart className="w-4 h-4" />
               Bán hàng & Đơn hàng
+            </button>
+          )}
+
+          {perms.canViewDebts && (
+            <button
+              onClick={() => setSelectedTab('debt')}
+              className={`px-4 py-2.5 text-xs font-semibold flex items-center gap-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
+                activeTab === 'debt'
+                  ? 'border-slate-900 text-slate-900'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Wallet className="w-4 h-4" />
+              Công nợ
             </button>
           )}
 
@@ -669,10 +933,23 @@ export default function BranchOperationsApp() {
             products={products}
             lots={lots}
             orders={orders}
+            customers={customers}
+            adjustmentRequests={adjustmentRequests}
             onCreateOrder={handleCreateOrder}
+            onCreateAdjustmentRequest={handleCreateAdjustmentRequest}
             onAddExtraToOrder={handleAddExtraToOrder}
             onRecordBreakage={handleRecordBreakage}
             onProcessReturn80={handleProcessReturn80}
+          />
+        )}
+
+        {activeTab === 'debt' && perms.canViewDebts && (
+          <DebtWorkspace
+            currentUser={currentUser}
+            orders={orders}
+            customers={customers}
+            staffList={DEMO_STAFF}
+            onCollectDebt={handleCollectDebt}
           />
         )}
 
@@ -712,6 +989,11 @@ export default function BranchOperationsApp() {
             returns={returns}
             cashflow={cashflow}
             auditLogs={auditLogs}
+            customers={customers}
+            adjustmentRequests={adjustmentRequests}
+            onReviewAdjustmentRequest={handleReviewAdjustmentRequest}
+            onRecordExpense={handleRecordExpense}
+            onOpenDebtTab={() => setSelectedTab('debt')}
           />
         )}
       </main>
