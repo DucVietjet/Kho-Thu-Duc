@@ -494,6 +494,7 @@ export default function SalesOrderWorkspace({
         setCustomerType(matchedCustomer.customer_type);
       } else {
         setSelectedCustomerId(null);
+        setCustomerType('homeowner');
         setCustomerName(data.customerName || '');
         setCustomerPhone(data.customerPhone || '');
         setDeliveryAddress(data.deliveryAddress || '');
@@ -535,14 +536,22 @@ export default function SalesOrderWorkspace({
       return;
     }
 
-    const validItems = resolvedLines
-      .filter((row) => row.product && row.lot && row.qtyBoxes > 0)
-      .map((row) => ({
-        product_id: row.product!.id,
-        lot_id: row.lot!.id,
-        qty_boxes: row.qtyBoxes,
-        unit_price: row.unitPrice,
-      }));
+    const invalidLineIndex = resolvedLines.findIndex(
+      (row) => !row.product || !row.lot || row.qtyBoxes <= 0
+    );
+    if (invalidLineIndex !== -1) {
+      setOrderError(
+        `Dòng gạch #${invalidLineIndex + 1} chưa có mã gạch, lô màu hoặc số lượng hợp lệ.`
+      );
+      return;
+    }
+
+    const validItems = resolvedLines.map((row) => ({
+      product_id: row.product!.id,
+      lot_id: row.lot!.id,
+      qty_boxes: row.qtyBoxes,
+      unit_price: row.unitPrice,
+    }));
 
     if (validItems.length === 0) {
       setOrderError('Đơn hàng cần ít nhất 1 dòng gạch và lô màu hợp lệ.');
@@ -1256,7 +1265,7 @@ export default function SalesOrderWorkspace({
                 type="number"
                 min={0}
                 max={orderTotals.totalAmount}
-                step={100000}
+                step={1}
                 value={depositAmount}
                 onChange={(e) =>
                   setDepositAmount(Math.max(0, Number(e.target.value)))

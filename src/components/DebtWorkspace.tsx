@@ -327,7 +327,7 @@ function CollectDebtModal({ target, onClose, onSubmit }: CollectDebtModalProps) 
               type="number"
               min={1}
               max={target.maxAmount}
-              step={1000}
+              step={1}
               required
               disabled={submitting}
               value={amountInput}
