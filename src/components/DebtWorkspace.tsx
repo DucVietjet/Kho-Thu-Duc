@@ -429,7 +429,7 @@ export default function DebtWorkspace({
   const salesOptions = useMemo(() => {
     const map = new Map<string, string>();
     for (const st of staffList) {
-      if (st.role === 'sales') {
+      if (st.role === 'sales' || st.role === 'branch_manager') {
         map.set(st.id, st.full_name);
       }
     }

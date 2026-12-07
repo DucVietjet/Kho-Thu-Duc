@@ -141,7 +141,7 @@ export default function ManagerReportWorkspace({
   const [reviewError, setReviewError] = useState<string | null>(null);
 
   const salesStaff = useMemo(
-    () => staffList.filter((s) => s.role === 'sales'),
+    () => staffList.filter((s) => s.role === 'sales' || s.role === 'branch_manager'),
     [staffList]
   );
   const productsById = useMemo(
@@ -782,7 +782,7 @@ export default function ManagerReportWorkspace({
               <option value="all">Tổng toàn chi nhánh</option>
               {salesStaff.map((s) => (
                 <option key={s.id} value={s.id}>
-                  NVKD: {s.full_name}
+                  {s.role === 'branch_manager' ? 'Trưởng CN' : 'NVKD'}: {s.full_name}
                 </option>
               ))}
             </select>
@@ -1023,7 +1023,7 @@ export default function ManagerReportWorkspace({
               className="font-bold text-sm text-slate-900 flex items-center gap-2"
             >
               <Users className="w-4 h-4 text-[#0E7490] shrink-0" aria-hidden="true" />
-              <span>Biểu đồ Doanh số NVKD so với Chỉ tiêu</span>
+              <span>Biểu đồ Doanh số Trưởng CN &amp; NVKD</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               {metrics.periodMode === 'year'
@@ -1034,7 +1034,7 @@ export default function ManagerReportWorkspace({
 
           {metrics.salesBreakdown.length === 0 ? (
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
-              Chưa có nhân viên kinh doanh nào trong chi nhánh.
+              Chưa có nhân sự bán hàng nào trong chi nhánh.
             </div>
           ) : (
             <div className="space-y-3.5 max-h-80 overflow-y-auto pr-1">
@@ -1067,8 +1067,13 @@ export default function ManagerReportWorkspace({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-slate-900 truncate">
-                        {staff.full_name}
+                      <span className="font-semibold text-slate-900 truncate inline-flex items-center gap-1.5">
+                        <span className="truncate">{staff.full_name}</span>
+                        {staff.role === 'branch_manager' && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-medium text-slate-600 shrink-0">
+                            Trưởng CN
+                          </span>
+                        )}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded border font-bold font-mono tabular-nums shrink-0 ${
@@ -1713,11 +1718,11 @@ export default function ManagerReportWorkspace({
 
             <div className="space-y-2">
               <div className="text-xs font-semibold text-slate-700">
-                Chỉ tiêu từng Nhân viên Kinh doanh ({salesStaff.length})
+                Chỉ tiêu từng Trưởng CN &amp; NVKD ({salesStaff.length})
               </div>
               {salesStaff.length === 0 ? (
                 <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
-                  Chưa có tài khoản NVKD trong chi nhánh.
+                  Chưa có tài khoản bán hàng trong chi nhánh.
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -1728,7 +1733,10 @@ export default function ManagerReportWorkspace({
                     >
                       <div className="min-w-0">
                         <div className="text-xs font-semibold text-slate-900 truncate">
-                          {st.full_name}
+                          {st.full_name}{' '}
+                          <span className="text-[11px] font-normal text-slate-500">
+                            ({st.role === 'branch_manager' ? 'Trưởng CN' : 'NVKD'})
+                          </span>
                         </div>
                         <div className="text-[11px] text-slate-500 font-mono truncate">
                           {st.email || st.phone || 'NVKD'}

@@ -368,6 +368,9 @@ describe('report-exporter', () => {
     const s1 = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['Doanh so NVKD theo nhom hang'], {
       header: 1,
     });
+    const rowManager = s1.find((r) => r[0] === 'Truong Chi Nhanh');
+    expect(rowManager).toBeDefined();
+
     const rowSalesA = s1.find((r) => r[0] === 'Nguyen Van A')!;
     expect(rowSalesA).toBeDefined();
     expect(rowSalesA[2]).toBe(150_000_000); // Override target Dec 2026

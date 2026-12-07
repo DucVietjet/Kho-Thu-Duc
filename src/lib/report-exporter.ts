@@ -171,7 +171,9 @@ export function buildBranchReportWorkbook(params: BranchReportExportParams): XLS
 
   const productsById = new Map(products.map((p) => [p.id, p]));
   const ordersById = new Map(orders.map((o) => [o.id, o]));
-  const salesStaff = staffList.filter((s) => s.role === 'sales');
+  const salesStaff = staffList.filter(
+    (s) => s.role === 'sales' || s.role === 'branch_manager'
+  );
 
   const periodOrders = orders.filter((o) => o.status !== 'cancelled' && matchPeriod(o.created_at));
   const periodReturns = returns.filter((r) => matchPeriod(r.created_at));
@@ -239,7 +241,7 @@ export function buildBranchReportWorkbook(params: BranchReportExportParams): XLS
   });
 
   const sheet1Header = [
-    'Nhân viên kinh doanh',
+    'Nhân sự (Trưởng CN / NVKD)',
     'Email',
     'Chỉ tiêu kỳ (VNĐ)',
     'Số đơn hàng',
