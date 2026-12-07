@@ -66,15 +66,104 @@ ALTER TABLE public.user_profiles ADD COLUMN IF NOT EXISTS phone TEXT;
 ALTER TABLE public.user_profiles ADD COLUMN IF NOT EXISTS vehicle_plate TEXT;
 ALTER TABLE public.user_profiles ADD COLUMN IF NOT EXISTS vehicle_capacity_kg NUMERIC(10, 2) DEFAULT 1500;
 
--- Trigger tự động tạo profile khi nhân viên đăng nhập OAuth lần đầu
+-- Danh sách nhân sự được Trưởng chi nhánh thêm / cấp quyền trước khi đăng nhập Google lần đầu
+CREATE TABLE IF NOT EXISTS staff_invitations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  branch_id UUID NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  phone TEXT,
+  role user_role NOT NULL DEFAULT 'sales',
+  monthly_sales_target NUMERIC(15, 2) DEFAULT 0,
+  vehicle_plate TEXT,
+  vehicle_capacity_kg NUMERIC(10, 2) DEFAULT 1500,
+  invited_by UUID REFERENCES user_profiles(id),
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  CONSTRAINT staff_invitations_role_check CHECK (role <> 'pending')
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_invitations_lower_email
+  ON public.staff_invitations (LOWER(TRIM(email)));
+CREATE INDEX IF NOT EXISTS idx_staff_invitations_branch
+  ON public.staff_invitations(branch_id, created_at DESC);
+
+-- Trigger tự động tạo profile khi nhân viên đăng nhập OAuth lần đầu (tự khớp nếu đã được Trưởng CN cấp quyền trước)
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER AS $$
+DECLARE
+  v_invite RECORD;
 BEGIN
+  SELECT * INTO v_invite
+  FROM public.staff_invitations
+  WHERE LOWER(TRIM(email)) = LOWER(TRIM(NEW.email))
+  LIMIT 1
+  FOR UPDATE;
+
+  IF FOUND THEN
+    INSERT INTO public.user_profiles (
+      id,
+      branch_id,
+      full_name,
+      email,
+      avatar_url,
+      phone,
+      role,
+      monthly_sales_target,
+      vehicle_plate,
+      vehicle_capacity_kg,
+      is_active
+    )
+    VALUES (
+      NEW.id,
+      v_invite.branch_id,
+      COALESCE(
+        NULLIF(TRIM(v_invite.full_name), ''),
+        NEW.raw_user_meta_data->>'full_name',
+        NEW.raw_user_meta_data->>'name',
+        split_part(NEW.email, '@', 1)
+      ),
+      LOWER(TRIM(NEW.email)),
+      NEW.raw_user_meta_data->>'avatar_url',
+      v_invite.phone,
+      v_invite.role,
+      COALESCE(v_invite.monthly_sales_target, 0),
+      v_invite.vehicle_plate,
+      COALESCE(v_invite.vehicle_capacity_kg, 1500),
+      true
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      branch_id = COALESCE(public.user_profiles.branch_id, EXCLUDED.branch_id),
+      full_name = COALESCE(NULLIF(TRIM(EXCLUDED.full_name), ''), public.user_profiles.full_name),
+      phone = COALESCE(EXCLUDED.phone, public.user_profiles.phone),
+      role = CASE
+        WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.role
+        ELSE public.user_profiles.role
+      END,
+      monthly_sales_target = CASE
+        WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.monthly_sales_target
+        ELSE public.user_profiles.monthly_sales_target
+      END,
+      vehicle_plate = CASE
+        WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.vehicle_plate
+        ELSE public.user_profiles.vehicle_plate
+      END,
+      vehicle_capacity_kg = CASE
+        WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.vehicle_capacity_kg
+        ELSE public.user_profiles.vehicle_capacity_kg
+      END,
+      is_active = true,
+      updated_at = now();
+
+    DELETE FROM public.staff_invitations WHERE id = v_invite.id;
+    RETURN NEW;
+  END IF;
+
   INSERT INTO public.user_profiles (id, full_name, email, avatar_url, role)
   VALUES (
     NEW.id,
     COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.raw_user_meta_data->>'name', split_part(NEW.email, '@', 1)),
-    NEW.email,
+    LOWER(TRIM(NEW.email)),
     NEW.raw_user_meta_data->>'avatar_url',
     'pending'
   )
@@ -2479,6 +2568,365 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
+-- M. Trưởng chi nhánh thêm mới / kích hoạt / cấp quyền trước nhân sự theo Email Google
+CREATE OR REPLACE FUNCTION public.add_or_invite_branch_staff(
+  p_branch_id UUID,
+  p_actor_id UUID,
+  p_email TEXT,
+  p_full_name TEXT,
+  p_role user_role DEFAULT 'sales',
+  p_phone TEXT DEFAULT NULL,
+  p_monthly_sales_target NUMERIC DEFAULT 0,
+  p_vehicle_plate TEXT DEFAULT NULL,
+  p_vehicle_capacity_kg NUMERIC DEFAULT 1500,
+  p_invitation_id UUID DEFAULT NULL
+)
+RETURNS JSONB AS $$
+DECLARE
+  v_actor RECORD;
+  v_existing RECORD;
+  v_auth_user RECORD;
+  v_email TEXT;
+  v_full_name TEXT;
+  v_phone TEXT;
+  v_target NUMERIC(15, 2);
+  v_plate TEXT;
+  v_capacity NUMERIC(10, 2);
+  v_inv_id UUID;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người thao tác';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới được thêm hoặc cấp quyền nhân sự';
+  END IF;
+
+  IF p_branch_id IS NULL OR v_actor.branch_id IS DISTINCT FROM p_branch_id THEN
+    RAISE EXCEPTION 'Không đúng chi nhánh đang quản lý';
+  END IF;
+
+  v_email := LOWER(TRIM(COALESCE(p_email, '')));
+  v_full_name := TRIM(COALESCE(p_full_name, ''));
+  v_phone := NULLIF(TRIM(COALESCE(p_phone, '')), '');
+
+  IF v_full_name = '' THEN
+    RAISE EXCEPTION 'Vui lòng nhập họ và tên nhân sự';
+  END IF;
+
+  IF v_email = '' OR position('@' IN v_email) <= 1 THEN
+    RAISE EXCEPTION 'Vui lòng nhập địa chỉ email Google hợp lệ';
+  END IF;
+
+  IF p_role IS NULL OR p_role = 'pending' THEN
+    RAISE EXCEPTION 'Vui lòng chọn vai trò chính thức cho nhân sự';
+  END IF;
+
+  v_target := CASE
+    WHEN p_role IN ('sales', 'branch_manager') THEN GREATEST(0, COALESCE(p_monthly_sales_target, 0))
+    ELSE 0
+  END;
+  v_plate := CASE
+    WHEN p_role = 'driver' THEN NULLIF(TRIM(COALESCE(p_vehicle_plate, '')), '')
+    ELSE NULL
+  END;
+  v_capacity := CASE
+    WHEN p_role = 'driver' THEN COALESCE(NULLIF(GREATEST(0, COALESCE(p_vehicle_capacity_kg, 0)), 0), 1500)
+    ELSE 1500
+  END;
+
+  -- 1. Kiểm tra xem email này đã có tài khoản user_profiles chưa
+  SELECT * INTO v_existing
+  FROM public.user_profiles
+  WHERE LOWER(TRIM(email)) = v_email
+  LIMIT 1
+  FOR UPDATE;
+
+  IF FOUND THEN
+    IF v_existing.id = p_actor_id THEN
+      RAISE EXCEPTION 'Email này là tài khoản Trưởng chi nhánh đang đăng nhập của bạn.';
+    END IF;
+
+    IF v_existing.branch_id = p_branch_id AND v_existing.role <> 'pending' AND v_existing.is_active = true THEN
+      RAISE EXCEPTION 'Nhân sự với email này đang hoạt động trong chi nhánh. Vui lòng dùng nút Chỉnh sửa để cập nhật.';
+    END IF;
+
+    UPDATE public.user_profiles
+    SET branch_id = p_branch_id,
+        full_name = v_full_name,
+        phone = v_phone,
+        role = p_role,
+        monthly_sales_target = v_target,
+        vehicle_plate = v_plate,
+        vehicle_capacity_kg = v_capacity,
+        is_active = true,
+        updated_at = now()
+    WHERE id = v_existing.id;
+
+    DELETE FROM public.staff_invitations WHERE LOWER(TRIM(email)) = v_email;
+
+    INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+    VALUES (
+      p_branch_id,
+      p_actor_id,
+      'ADD_ACTIVATE_STAFF',
+      'user_profiles',
+      v_existing.id,
+      jsonb_build_object('email', v_email, 'full_name', v_full_name, 'role', p_role),
+      'Trưởng chi nhánh thêm & kích hoạt tài khoản nhân sự ' || v_email
+    );
+
+    RETURN jsonb_build_object('status', 'activated', 'id', v_existing.id, 'email', v_email);
+  END IF;
+
+  -- 2. Kiểm tra trường hợp auth.users tồn tại nhưng chưa có dòng user_profiles
+  SELECT id, raw_user_meta_data INTO v_auth_user
+  FROM auth.users
+  WHERE LOWER(TRIM(email)) = v_email
+  LIMIT 1;
+
+  IF FOUND THEN
+    INSERT INTO public.user_profiles (
+      id, branch_id, full_name, email, avatar_url, phone, role,
+      monthly_sales_target, vehicle_plate, vehicle_capacity_kg, is_active
+    )
+    VALUES (
+      v_auth_user.id,
+      p_branch_id,
+      v_full_name,
+      v_email,
+      v_auth_user.raw_user_meta_data->>'avatar_url',
+      v_phone,
+      p_role,
+      v_target,
+      v_plate,
+      v_capacity,
+      true
+    );
+
+    DELETE FROM public.staff_invitations WHERE LOWER(TRIM(email)) = v_email;
+
+    INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+    VALUES (
+      p_branch_id,
+      p_actor_id,
+      'ADD_ACTIVATE_STAFF',
+      'user_profiles',
+      v_auth_user.id,
+      jsonb_build_object('email', v_email, 'full_name', v_full_name, 'role', p_role),
+      'Trưởng chi nhánh thêm & kích hoạt tài khoản nhân sự ' || v_email
+    );
+
+    RETURN jsonb_build_object('status', 'activated', 'id', v_auth_user.id, 'email', v_email);
+  END IF;
+
+  -- 3. Chưa từng đăng nhập Google -> lưu lời mời / cấp quyền trước
+  IF p_invitation_id IS NOT NULL THEN
+    IF EXISTS (
+      SELECT 1 FROM public.staff_invitations
+      WHERE LOWER(TRIM(email)) = v_email AND id <> p_invitation_id
+    ) THEN
+      RAISE EXCEPTION 'Email này đã được gán cho một nhân sự chờ kích hoạt khác.';
+    END IF;
+
+    UPDATE public.staff_invitations
+    SET email = v_email,
+        full_name = v_full_name,
+        phone = v_phone,
+        role = p_role,
+        monthly_sales_target = v_target,
+        vehicle_plate = v_plate,
+        vehicle_capacity_kg = v_capacity,
+        updated_at = now()
+    WHERE id = p_invitation_id AND branch_id = p_branch_id
+    RETURNING id INTO v_inv_id;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Không tìm thấy thông tin nhân sự chờ đăng nhập cần cập nhật.';
+    END IF;
+
+    INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+    VALUES (
+      p_branch_id,
+      p_actor_id,
+      'UPDATE_STAFF_INVITATION',
+      'staff_invitations',
+      v_inv_id,
+      jsonb_build_object('email', v_email, 'full_name', v_full_name, 'role', p_role),
+      'Cập nhật thông tin cấp quyền trước cho ' || v_email
+    );
+
+    RETURN jsonb_build_object('status', 'updated_invitation', 'id', v_inv_id, 'email', v_email);
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.staff_invitations
+    WHERE LOWER(TRIM(email)) = v_email
+  ) THEN
+    RAISE EXCEPTION 'Email này đã có trong danh sách chờ đăng nhập Google. Vui lòng bấm Sửa trên thẻ tương ứng.';
+  END IF;
+
+  INSERT INTO public.staff_invitations (
+    branch_id, email, full_name, phone, role,
+    monthly_sales_target, vehicle_plate, vehicle_capacity_kg, invited_by
+  )
+  VALUES (
+    p_branch_id, v_email, v_full_name, v_phone, p_role,
+    v_target, v_plate, v_capacity, p_actor_id
+  )
+  RETURNING id INTO v_inv_id;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    p_branch_id,
+    p_actor_id,
+    'INVITE_BRANCH_STAFF',
+    'staff_invitations',
+    v_inv_id,
+    jsonb_build_object('email', v_email, 'full_name', v_full_name, 'role', p_role),
+    'Thêm mới nhân sự (cấp quyền trước khi đăng nhập Google): ' || v_email
+  );
+
+  RETURN jsonb_build_object('status', 'invited', 'id', v_inv_id, 'email', v_email);
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+CREATE OR REPLACE FUNCTION public.delete_staff_invitation(
+  p_invitation_id UUID,
+  p_actor_id UUID
+)
+RETURNS VOID AS $$
+DECLARE
+  v_actor RECORD;
+  v_email TEXT;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người thao tác';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới được thu hồi lời mời nhân sự';
+  END IF;
+
+  DELETE FROM public.staff_invitations
+  WHERE id = p_invitation_id AND branch_id = v_actor.branch_id
+  RETURNING email INTO v_email;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy lời mời nhân sự cần xóa';
+  END IF;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, old_data, reason)
+  VALUES (
+    v_actor.branch_id,
+    p_actor_id,
+    'DELETE_STAFF_INVITATION',
+    'staff_invitations',
+    p_invitation_id,
+    jsonb_build_object('email', v_email),
+    'Thu hồi quyền đăng nhập cấp trước của ' || v_email
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+CREATE OR REPLACE FUNCTION public.claim_my_staff_invitation()
+RETURNS BOOLEAN AS $$
+DECLARE
+  v_uid UUID;
+  v_auth_user RECORD;
+  v_invite RECORD;
+  v_existing RECORD;
+BEGIN
+  v_uid := auth.uid();
+  IF v_uid IS NULL THEN
+    RETURN false;
+  END IF;
+
+  SELECT id, email, raw_user_meta_data INTO v_auth_user
+  FROM auth.users
+  WHERE id = v_uid;
+
+  IF NOT FOUND OR v_auth_user.email IS NULL THEN
+    RETURN false;
+  END IF;
+
+  SELECT * INTO v_invite
+  FROM public.staff_invitations
+  WHERE LOWER(TRIM(email)) = LOWER(TRIM(v_auth_user.email))
+  LIMIT 1
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  SELECT * INTO v_existing
+  FROM public.user_profiles
+  WHERE id = v_uid
+  FOR UPDATE;
+
+  IF FOUND AND v_existing.role <> 'pending' AND v_existing.branch_id IS NOT NULL THEN
+    RETURN false;
+  END IF;
+
+  INSERT INTO public.user_profiles (
+    id, branch_id, full_name, email, avatar_url, phone, role,
+    monthly_sales_target, vehicle_plate, vehicle_capacity_kg, is_active
+  )
+  VALUES (
+    v_uid,
+    v_invite.branch_id,
+    COALESCE(
+      NULLIF(TRIM(v_invite.full_name), ''),
+      v_auth_user.raw_user_meta_data->>'full_name',
+      v_auth_user.raw_user_meta_data->>'name',
+      split_part(v_auth_user.email, '@', 1)
+    ),
+    LOWER(TRIM(v_auth_user.email)),
+    v_auth_user.raw_user_meta_data->>'avatar_url',
+    v_invite.phone,
+    v_invite.role,
+    COALESCE(v_invite.monthly_sales_target, 0),
+    v_invite.vehicle_plate,
+    COALESCE(v_invite.vehicle_capacity_kg, 1500),
+    true
+  )
+  ON CONFLICT (id) DO UPDATE SET
+    branch_id = EXCLUDED.branch_id,
+    full_name = COALESCE(NULLIF(TRIM(EXCLUDED.full_name), ''), public.user_profiles.full_name),
+    phone = COALESCE(EXCLUDED.phone, public.user_profiles.phone),
+    role = EXCLUDED.role,
+    monthly_sales_target = EXCLUDED.monthly_sales_target,
+    vehicle_plate = EXCLUDED.vehicle_plate,
+    vehicle_capacity_kg = EXCLUDED.vehicle_capacity_kg,
+    is_active = true,
+    updated_at = now();
+
+  DELETE FROM public.staff_invitations WHERE id = v_invite.id;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    v_invite.branch_id,
+    v_uid,
+    'CLAIM_STAFF_INVITATION',
+    'user_profiles',
+    v_uid,
+    jsonb_build_object('email', LOWER(TRIM(v_auth_user.email)), 'role', v_invite.role),
+    'Nhân sự nhận quyền tự động khi đăng nhập Google lần đầu'
+  );
+
+  RETURN true;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
 -- Phân quyền EXECUTE cho RPCs
 REVOKE ALL ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) TO authenticated, service_role;
@@ -2522,11 +2970,21 @@ GRANT EXECUTE ON FUNCTION public.setup_or_update_branch(UUID, UUID, TEXT, TEXT, 
 REVOKE ALL ON FUNCTION public.delete_or_archive_tile_product(UUID, UUID) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.delete_or_archive_tile_product(UUID, UUID) TO authenticated, service_role;
 
+REVOKE ALL ON FUNCTION public.add_or_invite_branch_staff(UUID, UUID, TEXT, TEXT, user_role, TEXT, NUMERIC, TEXT, NUMERIC, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.add_or_invite_branch_staff(UUID, UUID, TEXT, TEXT, user_role, TEXT, NUMERIC, TEXT, NUMERIC, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.delete_staff_invitation(UUID, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.delete_staff_invitation(UUID, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.claim_my_staff_invitation() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.claim_my_staff_invitation() TO authenticated, service_role;
+
 -- ============================================================================
 -- 18. ROW LEVEL SECURITY (RLS) - MA TRẬN PHÂN QUYỀN TẠI TẦNG DATABASE
 -- ============================================================================
 ALTER TABLE branches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE staff_invitations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE products ENABLE ROW LEVEL SECURITY;
 ALTER TABLE product_costs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tile_lots ENABLE ROW LEVEL SECURITY;
@@ -2551,6 +3009,7 @@ DROP POLICY IF EXISTS "Users read own profile" ON user_profiles;
 DROP POLICY IF EXISTS "Manager reads branch and pending profiles" ON user_profiles;
 DROP POLICY IF EXISTS "Warehouse reads active branch drivers" ON user_profiles;
 DROP POLICY IF EXISTS "Manager updates branch and pending profiles" ON user_profiles;
+DROP POLICY IF EXISTS "Manager manages branch staff_invitations" ON staff_invitations;
 
 DROP POLICY IF EXISTS "Active users read products" ON products;
 DROP POLICY IF EXISTS "Manager manages products" ON products;
@@ -2657,6 +3116,18 @@ CREATE POLICY "Manager updates branch and pending profiles"
   )
   WITH CHECK (
     public.current_user_role() = 'branch_manager'
+  );
+
+-- 18.2b staff_invitations
+CREATE POLICY "Manager manages branch staff_invitations"
+  ON staff_invitations FOR ALL TO authenticated
+  USING (
+    public.current_user_role() = 'branch_manager'
+    AND branch_id = public.current_user_branch_id()
+  )
+  WITH CHECK (
+    public.current_user_role() = 'branch_manager'
+    AND branch_id = public.current_user_branch_id()
   );
 
 -- 18.3 products & product_costs (tách giá vốn chỉ cho Trưởng chi nhánh)

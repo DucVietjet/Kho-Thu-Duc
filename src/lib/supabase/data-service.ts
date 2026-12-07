@@ -19,6 +19,7 @@ import type {
   OrderStatus,
   PaymentMethod,
   ReturnRecord,
+  StaffInvitation,
   TileLot,
   TileProduct,
   UserProfile,
@@ -28,6 +29,7 @@ import type {
 export interface BranchSnapshot {
   branch: Branch | null;
   staffList: UserProfile[];
+  staffInvitations: StaffInvitation[];
   products: TileProduct[];
   lots: TileLot[];
   customers: Customer[];
@@ -315,6 +317,49 @@ function mapUserProfileRow(row: Record<string, unknown>): UserProfile {
   };
 }
 
+function mapStaffInvitationRow(row: Record<string, unknown>): StaffInvitation {
+  const rawRole = String(row.role ?? 'sales');
+  const role: Exclude<UserRole, 'pending'> =
+    rawRole === 'branch_manager' ||
+    rawRole === 'sales' ||
+    rawRole === 'warehouse' ||
+    rawRole === 'driver'
+      ? rawRole
+      : 'sales';
+
+  return {
+    id: String(row.id),
+    branch_id: String(row.branch_id),
+    email: String(row.email ?? ''),
+    full_name: String(row.full_name ?? ''),
+    phone: row.phone ? String(row.phone) : undefined,
+    role,
+    monthly_sales_target: Number(row.monthly_sales_target ?? 0),
+    vehicle_plate: row.vehicle_plate ? String(row.vehicle_plate) : undefined,
+    vehicle_capacity_kg:
+      row.vehicle_capacity_kg !== null && row.vehicle_capacity_kg !== undefined
+        ? Number(row.vehicle_capacity_kg)
+        : 1500,
+    invited_by: row.invited_by ? String(row.invited_by) : undefined,
+    created_at: row.created_at ? String(row.created_at) : undefined,
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+function isMissingDatabaseArtifact(error: unknown, keywords: string[] = []): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const errObj = error as SupabaseErrorLike;
+  const code = String(errObj.code || '');
+  const msg = String(errObj.message || '').toLowerCase();
+  if (code === '42P01' || code === '42883' || code === 'PGRST202' || code === 'PGRST205') {
+    return true;
+  }
+  if (msg.includes('does not exist') || msg.includes('schema cache')) {
+    return true;
+  }
+  return keywords.some((kw) => msg.includes(kw.toLowerCase()));
+}
+
 function mapBranchRow(row: Record<string, unknown>): Branch {
   return {
     id: String(row.id),
@@ -532,7 +577,26 @@ export async function fetchCurrentUserProfile(userId: string): Promise<UserProfi
     .maybeSingle();
 
   throwIfError(error, 'Không thể tải thông tin tài khoản');
-  return data ? mapUserProfileRow(data as Record<string, unknown>) : null;
+
+  const initial = data ? mapUserProfileRow(data as Record<string, unknown>) : null;
+  if (!initial || initial.role === 'pending' || !initial.branch_id) {
+    try {
+      const { data: claimed, error: claimErr } = await supabase.rpc('claim_my_staff_invitation');
+      if (!claimErr && claimed === true) {
+        const { data: refreshed, error: refetchErr } = await supabase
+          .from('user_profiles')
+          .select('*')
+          .eq('id', userId)
+          .maybeSingle();
+        throwIfError(refetchErr, 'Không thể tải lại thông tin tài khoản');
+        return refreshed ? mapUserProfileRow(refreshed as Record<string, unknown>) : initial;
+      }
+    } catch {
+      // Bỏ qua nếu RPC claim_my_staff_invitation chưa được cài trên DB cũ
+    }
+  }
+
+  return initial;
 }
 
 /**
@@ -547,6 +611,7 @@ export async function fetchBranchSnapshot(
     return {
       branch: null,
       staffList: [],
+      staffInvitations: [],
       products: [],
       lots: [],
       customers: [],
@@ -576,6 +641,7 @@ export async function fetchBranchSnapshot(
   const [
     branchRes,
     staffRes,
+    staffInvitationsRes,
     productsRes,
     productCostsRes,
     lotsRes,
@@ -590,6 +656,13 @@ export async function fetchBranchSnapshot(
   ] = await Promise.all([
     supabase.from('branches').select('*').eq('id', branchId).maybeSingle(),
     staffQuery,
+    isManager
+      ? supabase
+          .from('staff_invitations')
+          .select('*')
+          .eq('branch_id', branchId)
+          .order('created_at', { ascending: false })
+      : Promise.resolve({ data: [], error: null }),
     supabase.from('products').select('*').order('sku', { ascending: true }),
     isManager
       ? supabase.from('product_costs').select('product_id, cost_price')
@@ -653,6 +726,9 @@ export async function fetchBranchSnapshot(
 
   throwIfError(branchRes.error, 'Không thể tải thông tin chi nhánh');
   throwIfError(staffRes.error, 'Không thể tải danh sách nhân sự');
+  if (isManager && staffInvitationsRes.error && !isMissingDatabaseArtifact(staffInvitationsRes.error, ['staff_invitations'])) {
+    throwIfError(staffInvitationsRes.error, 'Không thể tải danh sách nhân sự chờ đăng nhập');
+  }
   throwIfError(productsRes.error, 'Không thể tải danh mục gạch');
   if (isManager) {
     throwIfError(productCostsRes.error, 'Không thể tải bảng giá vốn');
@@ -673,6 +749,10 @@ export async function fetchBranchSnapshot(
 
   const staffList = ((staffRes.data || []) as Record<string, unknown>[]).map(mapUserProfileRow);
   const staffMap = new Map<string, UserProfile>(staffList.map((s) => [s.id, s]));
+  const staffInvitations: StaffInvitation[] =
+    isManager && !staffInvitationsRes.error
+      ? ((staffInvitationsRes.data || []) as Record<string, unknown>[]).map(mapStaffInvitationRow)
+      : [];
 
   const costMap = new Map<string, number>();
   if (isManager && productCostsRes.data) {
@@ -801,6 +881,7 @@ export async function fetchBranchSnapshot(
   return {
     branch,
     staffList,
+    staffInvitations,
     products,
     lots,
     customers,
@@ -1792,4 +1873,145 @@ export async function deleteOrArchiveProductRpc(
 
   throwIfError(error, 'Không thể xóa mã gạch');
   return 'deleted';
+}
+
+export interface AddOrInviteStaffInput {
+  branchId: string;
+  actorId: string;
+  email: string;
+  full_name: string;
+  role: Exclude<UserRole, 'pending'>;
+  phone?: string | null;
+  monthly_sales_target?: number;
+  vehicle_plate?: string | null;
+  vehicle_capacity_kg?: number | null;
+  invitationId?: string;
+}
+
+export interface AddOrInviteStaffResult {
+  status: 'activated' | 'invited' | 'updated_invitation';
+  id: string;
+  email: string;
+}
+
+export async function addOrInviteBranchStaff(
+  input: AddOrInviteStaffInput
+): Promise<AddOrInviteStaffResult> {
+  const cleanEmail = input.email.trim().toLowerCase();
+  const cleanName = input.full_name.trim();
+  const cleanPhone = input.phone?.trim() || null;
+
+  if (!cleanName) {
+    throw new Error('Vui lòng nhập họ và tên nhân sự.');
+  }
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Vui lòng nhập địa chỉ email Google hợp lệ.');
+  }
+
+  const isTargetRole = input.role === 'sales' || input.role === 'branch_manager';
+  const isDriverRole = input.role === 'driver';
+  const cleanTarget = isTargetRole ? Math.max(0, Number(input.monthly_sales_target) || 0) : 0;
+  const cleanPlate = isDriverRole ? input.vehicle_plate?.trim() || null : null;
+  const cleanCapacity = isDriverRole
+    ? Math.max(1, Number(input.vehicle_capacity_kg) || 1500)
+    : 1500;
+
+  const supabase = createClient();
+  const { data, error } = await supabase.rpc('add_or_invite_branch_staff', {
+    p_branch_id: input.branchId,
+    p_actor_id: input.actorId,
+    p_email: cleanEmail,
+    p_full_name: cleanName,
+    p_role: input.role,
+    p_phone: cleanPhone,
+    p_monthly_sales_target: cleanTarget,
+    p_vehicle_plate: cleanPlate,
+    p_vehicle_capacity_kg: cleanCapacity,
+    p_invitation_id: input.invitationId || null,
+  });
+
+  if (!error && data && typeof data === 'object') {
+    const resObj = data as Record<string, unknown>;
+    const statusRaw = String(resObj.status || 'invited');
+    const status: AddOrInviteStaffResult['status'] =
+      statusRaw === 'activated' || statusRaw === 'updated_invitation' ? statusRaw : 'invited';
+    return {
+      status,
+      id: String(resObj.id || ''),
+      email: String(resObj.email || cleanEmail),
+    };
+  }
+
+  // Fallback nếu SQL chưa cập nhật hàm RPC add_or_invite_branch_staff
+  if (error && isMissingDatabaseArtifact(error, ['add_or_invite_branch_staff'])) {
+    const { data: existingProfile } = await supabase
+      .from('user_profiles')
+      .select('*')
+      .ilike('email', cleanEmail)
+      .maybeSingle();
+
+    if (existingProfile) {
+      const existing = mapUserProfileRow(existingProfile as Record<string, unknown>);
+      if (existing.id === input.actorId) {
+        throw new Error('Email này là tài khoản Trưởng chi nhánh đang đăng nhập của bạn.');
+      }
+      if (
+        existing.branch_id === input.branchId &&
+        existing.role !== 'pending' &&
+        existing.is_active !== false
+      ) {
+        throw new Error(
+          'Nhân sự với email này đang hoạt động trong chi nhánh. Vui lòng bấm Chỉnh sửa để cập nhật.'
+        );
+      }
+
+      const updated = await updateStaffProfile(existing.id, {
+        branch_id: input.branchId,
+        full_name: cleanName,
+        phone: cleanPhone,
+        role: input.role,
+        monthly_sales_target: cleanTarget,
+        vehicle_plate: cleanPlate,
+        vehicle_capacity_kg: cleanCapacity,
+        is_active: true,
+      });
+
+      return {
+        status: 'activated',
+        id: updated.id,
+        email: updated.email,
+      };
+    }
+
+    throw new Error(
+      'Vui lòng cập nhật tệp supabase/schema.sql mới nhất trong Supabase SQL Editor để sử dụng tính năng thêm nhân sự trước khi đăng nhập Google.'
+    );
+  }
+
+  throwIfError(error, 'Không thể thêm nhân sự mới');
+  throw new Error('Không nhận được kết quả sau khi lưu nhân sự.');
+}
+
+export async function deleteStaffInvitation(
+  invitationId: string,
+  actorId: string
+): Promise<void> {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('delete_staff_invitation', {
+    p_invitation_id: invitationId,
+    p_actor_id: actorId,
+  });
+
+  if (!error) return;
+
+  if (isMissingDatabaseArtifact(error, ['delete_staff_invitation'])) {
+    const { error: delErr } = await supabase
+      .from('staff_invitations')
+      .delete()
+      .eq('id', invitationId);
+    throwIfError(delErr, 'Không thể thu hồi lời mời nhân sự');
+    return;
+  }
+
+  throwIfError(error, 'Không thể thu hồi lời mời nhân sự');
 }

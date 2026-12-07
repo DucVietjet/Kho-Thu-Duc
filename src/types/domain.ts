@@ -42,6 +42,21 @@ export interface UserProfile {
   updated_at?: string;
 }
 
+export interface StaffInvitation {
+  id: string;
+  branch_id: string;
+  email: string;
+  full_name: string;
+  phone?: string;
+  role: Exclude<UserRole, 'pending'>;
+  monthly_sales_target: number;
+  vehicle_plate?: string;
+  vehicle_capacity_kg?: number;
+  invited_by?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface TileProduct {
   id: string;
   sku: string;

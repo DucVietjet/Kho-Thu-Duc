@@ -14,6 +14,7 @@ import {
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
 import {
   addOrderAddonItemRpc,
+  addOrInviteBranchStaff,
   approveAdjustmentRequestRpc,
   type BranchSnapshot,
   bulkImportTileLotsRpc,
@@ -22,6 +23,7 @@ import {
   createAdjustmentRequest,
   createOrderRpc,
   deleteOrArchiveProductRpc,
+  deleteStaffInvitation,
   driverAcceptOrderRpc,
   driverConfirmDeliveryRpc,
   exportOrderRpc,
@@ -47,7 +49,7 @@ import WarehouseWorkspace, { type SaveWarehouseProductPayload } from '@/componen
 import DriverPodWorkspace, {
   type DriverPodConfirmPayload,
 } from '@/components/DriverPodWorkspace';
-import StaffWorkspace from '@/components/StaffWorkspace';
+import StaffWorkspace, { type AddStaffPayload } from '@/components/StaffWorkspace';
 import ManagerReportWorkspace, {
   type RecordOperatingExpensePayload,
 } from '@/components/ManagerReportWorkspace';
@@ -82,6 +84,7 @@ type TabKey = 'sales' | 'debt' | 'warehouse' | 'driver' | 'staff' | 'manager_rep
 const EMPTY_SNAPSHOT: BranchSnapshot = {
   branch: null,
   staffList: [],
+  staffInvitations: [],
   products: [],
   lots: [],
   customers: [],
@@ -360,6 +363,7 @@ export default function BranchOperationsApp() {
   const {
     branch,
     staffList,
+    staffInvitations,
     products,
     lots,
     customers,
@@ -1077,6 +1081,36 @@ export default function BranchOperationsApp() {
     await refreshAfterMutation('Đã cập nhật hồ sơ nhân sự chi nhánh.');
   };
 
+  const handleAddOrInviteStaff = async (payload: AddStaffPayload) => {
+    const result = await addOrInviteBranchStaff({
+      branchId: currentUser.branch_id,
+      actorId: currentUser.id,
+      email: payload.email,
+      full_name: payload.full_name,
+      role: payload.role,
+      phone: payload.phone,
+      monthly_sales_target: payload.monthly_sales_target,
+      vehicle_plate: payload.vehicle_plate,
+      vehicle_capacity_kg: payload.vehicle_capacity_kg,
+      invitationId: payload.invitationId,
+    });
+
+    await refreshAfterMutation(
+      result.status === 'activated'
+        ? `Đã kích hoạt tài khoản nhân sự ${result.email} vào chi nhánh.`
+        : result.status === 'updated_invitation'
+          ? `Đã cập nhật thông tin cấp quyền trước cho ${result.email}.`
+          : `Đã thêm ${result.email}. Nhân sự sẽ tự vào chi nhánh khi đăng nhập Google lần đầu.`
+    );
+
+    return result;
+  };
+
+  const handleDeleteStaffInvitation = async (invitationId: string) => {
+    await deleteStaffInvitation(invitationId, currentUser.id);
+    await refreshAfterMutation('Đã thu hồi quyền đăng nhập cấp trước của nhân sự.');
+  };
+
   const openImportForMode = (mode: ImportMode) => {
     setImportModalMode(mode);
     setImportModalOpen(true);
@@ -1380,9 +1414,12 @@ export default function BranchOperationsApp() {
         {activeTab === 'staff' && allowedTabs.staff && (
           <StaffWorkspace
             staffList={staffList}
+            staffInvitations={staffInvitations}
             branchId={currentUser.branch_id}
             currentUserId={currentUser.id}
             onUpdateStaff={handleUpdateStaff}
+            onAddStaff={isManager ? handleAddOrInviteStaff : undefined}
+            onDeleteInvitation={isManager ? handleDeleteStaffInvitation : undefined}
           />
         )}
 

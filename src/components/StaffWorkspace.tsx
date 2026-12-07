@@ -5,26 +5,51 @@ import {
   AlertCircle,
   Check,
   Clock,
+  Copy,
   Lock,
   Mail,
   Pencil,
   Phone,
   Search,
   ShieldAlert,
+  Trash2,
   Truck,
   UserCheck,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import { formatVND } from '@/lib/demo-data';
-import type { StaffProfilePatch } from '@/lib/supabase/data-service';
-import { ROLE_LABELS, type UserProfile, type UserRole } from '@/types/domain';
+import type {
+  AddOrInviteStaffResult,
+  StaffProfilePatch,
+} from '@/lib/supabase/data-service';
+import {
+  ROLE_LABELS,
+  type StaffInvitation,
+  type UserProfile,
+  type UserRole,
+} from '@/types/domain';
+
+export interface AddStaffPayload {
+  email: string;
+  full_name: string;
+  role: Exclude<UserRole, 'pending'>;
+  phone?: string | null;
+  monthly_sales_target?: number;
+  vehicle_plate?: string | null;
+  vehicle_capacity_kg?: number | null;
+  invitationId?: string;
+}
 
 interface StaffWorkspaceProps {
   staffList: UserProfile[];
+  staffInvitations?: StaffInvitation[];
   branchId?: string;
   currentUserId: string;
   onUpdateStaff: (id: string, patch: StaffProfilePatch) => Promise<void> | void;
+  onAddStaff?: (payload: AddStaffPayload) => Promise<AddOrInviteStaffResult | void> | void;
+  onDeleteInvitation?: (invitationId: string) => Promise<void> | void;
 }
 
 type AssignableRole = Exclude<UserRole, 'pending'>;
@@ -305,6 +330,7 @@ function StaffEditModal({ user, isSelf, onClose, onSave }: StaffEditModalProps) 
   const initialRole: AssignableRole =
     user.role === 'pending' ? 'sales' : user.role;
 
+  const [fullName, setFullName] = useState(user.full_name || '');
   const [role, setRole] = useState<AssignableRole>(initialRole);
   const [phone, setPhone] = useState(user.phone || '');
   const [monthlyTarget, setMonthlyTarget] = useState(
@@ -336,6 +362,11 @@ function StaffEditModal({ user, isSelf, onClose, onSave }: StaffEditModalProps) 
     e.preventDefault();
     setError(null);
 
+    if (!fullName.trim()) {
+      setError('Vui lòng nhập họ và tên nhân sự.');
+      return;
+    }
+
     if (showTargetField && monthlyTarget.trim() !== '' && Number(monthlyTarget) < 0) {
       setError('Chỉ tiêu doanh số không được nhỏ hơn 0.');
       return;
@@ -353,6 +384,7 @@ function StaffEditModal({ user, isSelf, onClose, onSave }: StaffEditModalProps) 
     setSaving(true);
     try {
       const patch: StaffProfilePatch = {
+        full_name: fullName.trim(),
         role: isSelf ? user.role : role,
         phone: phone.trim() || null,
         is_active: isSelf ? true : isActive,
@@ -419,6 +451,24 @@ function StaffEditModal({ user, isSelf, onClose, onSave }: StaffEditModalProps) 
               <span>{error}</span>
             </div>
           )}
+
+          <div className="space-y-1">
+            <label
+              htmlFor="edit-staff-name"
+              className="block text-xs font-medium text-slate-700"
+            >
+              Họ và tên
+            </label>
+            <input
+              id="edit-staff-name"
+              type="text"
+              required
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              placeholder="Nguyễn Văn A"
+              className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900"
+            />
+          </div>
 
           <div className="space-y-1">
             <label
@@ -586,15 +636,423 @@ function StaffEditModal({ user, isSelf, onClose, onSave }: StaffEditModalProps) 
   );
 }
 
+interface StaffAddModalProps {
+  initialInvitation: StaffInvitation | null;
+  staffList: UserProfile[];
+  staffInvitations: StaffInvitation[];
+  onClose: () => void;
+  onSave: (payload: AddStaffPayload) => Promise<AddOrInviteStaffResult | void> | void;
+}
+
+function StaffAddModal({
+  initialInvitation,
+  staffList,
+  staffInvitations,
+  onClose,
+  onSave,
+}: StaffAddModalProps) {
+  const [fullName, setFullName] = useState(initialInvitation?.full_name || '');
+  const [email, setEmail] = useState(initialInvitation?.email || '');
+  const [role, setRole] = useState<AssignableRole>(initialInvitation?.role || 'sales');
+  const [phone, setPhone] = useState(initialInvitation?.phone || '');
+  const [monthlyTarget, setMonthlyTarget] = useState(
+    initialInvitation && initialInvitation.monthly_sales_target > 0
+      ? String(initialInvitation.monthly_sales_target)
+      : ''
+  );
+  const [vehiclePlate, setVehiclePlate] = useState(initialInvitation?.vehicle_plate || '');
+  const [vehicleCapacityKg, setVehicleCapacityKg] = useState(
+    initialInvitation?.vehicle_capacity_kg ? String(initialInvitation.vehicle_capacity_kg) : '1500'
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose, saving]);
+
+  const showTargetField = role === 'sales' || role === 'branch_manager';
+  const showDriverFields = role === 'driver';
+  const parsedTarget = Math.max(0, Number(monthlyTarget) || 0);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    const cleanName = fullName.trim();
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (!cleanName) {
+      setError('Vui lòng nhập họ và tên nhân sự.');
+      return;
+    }
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Vui lòng nhập địa chỉ email Google hợp lệ.');
+      return;
+    }
+
+    const activeMatch = staffList.find(
+      (u) =>
+        u.email.trim().toLowerCase() === cleanEmail &&
+        u.role !== 'pending' &&
+        u.is_active !== false
+    );
+    if (activeMatch) {
+      setError(
+        `Email "${cleanEmail}" đang hoạt động trong danh sách nhân sự (${activeMatch.full_name}). Vui lòng dùng nút Chỉnh sửa.`
+      );
+      return;
+    }
+
+    const duplicateInvite = staffInvitations.find(
+      (inv) =>
+        inv.email.trim().toLowerCase() === cleanEmail &&
+        inv.id !== initialInvitation?.id
+    );
+    if (duplicateInvite) {
+      setError(
+        `Email "${cleanEmail}" đã có trong danh sách chờ đăng nhập Google (${duplicateInvite.full_name}).`
+      );
+      return;
+    }
+
+    if (showTargetField && monthlyTarget.trim() !== '' && Number(monthlyTarget) < 0) {
+      setError('Chỉ tiêu doanh số không được nhỏ hơn 0.');
+      return;
+    }
+
+    if (
+      showDriverFields &&
+      vehicleCapacityKg.trim() !== '' &&
+      Number(vehicleCapacityKg) <= 0
+    ) {
+      setError('Tải trọng xe phải lớn hơn 0.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await onSave({
+        invitationId: initialInvitation?.id,
+        full_name: cleanName,
+        email: cleanEmail,
+        role,
+        phone: phone.trim() || null,
+        monthly_sales_target: showTargetField ? parsedTarget : 0,
+        vehicle_plate: showDriverFields ? vehiclePlate.trim() || null : null,
+        vehicle_capacity_kg: showDriverFields
+          ? Math.max(1, Number(vehicleCapacityKg) || 1500)
+          : 1500,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không thể thêm nhân sự mới.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+      onClick={() => {
+        if (!saving) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="staff-add-modal-title"
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white w-full sm:max-w-lg rounded-t-xl sm:rounded-xl border border-slate-200 max-h-[90vh] flex flex-col overflow-hidden"
+      >
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h3
+              id="staff-add-modal-title"
+              className="text-base font-bold text-slate-900 truncate"
+            >
+              {initialInvitation ? 'Chỉnh sửa nhân sự chờ đăng nhập' : 'Thêm nhân sự chi nhánh'}
+            </h3>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Cấp quyền sẵn theo Email Google hoặc kích hoạt ngay tài khoản đang chờ duyệt.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            aria-label="Đóng hộp thoại thêm nhân sự"
+            className="min-h-[44px] min-w-[44px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 flex items-center justify-center cursor-pointer disabled:opacity-50"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs"
+            >
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs text-slate-700 leading-relaxed">
+            Nếu nhân sự đã bấm đăng nhập Google trước đó, hệ thống sẽ kích hoạt ngay lập tức. Nếu
+            chưa, họ chỉ cần đăng nhập bằng đúng Email Google dưới đây để vào thẳng phân hệ được
+            gán.
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1 sm:col-span-2">
+              <label
+                htmlFor="add-staff-name"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Họ và tên nhân sự
+              </label>
+              <input
+                id="add-staff-name"
+                type="text"
+                required
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                placeholder="Ví dụ: Nguyễn Văn An"
+                className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900"
+              />
+            </div>
+
+            <div className="space-y-1 sm:col-span-2">
+              <label
+                htmlFor="add-staff-email"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Email Google đăng nhập
+              </label>
+              <input
+                id="add-staff-email"
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="nhanvien@gmail.com"
+                className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label
+                htmlFor="add-staff-role"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Vai trò phân công
+              </label>
+              <select
+                id="add-staff-role"
+                value={role}
+                onChange={(e) => setRole(e.target.value as AssignableRole)}
+                className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 cursor-pointer"
+              >
+                {ASSIGNABLE_ROLES.map((r) => (
+                  <option key={r} value={r}>
+                    {ROLE_LABELS[r]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label
+                htmlFor="add-staff-phone"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Số điện thoại
+              </label>
+              <input
+                id="add-staff-phone"
+                type="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="0901234567"
+                className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 font-mono tabular-nums"
+              />
+            </div>
+          </div>
+
+          {showTargetField && (
+            <div className="space-y-1">
+              <label
+                htmlFor="add-staff-target"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Chỉ tiêu doanh số tháng (VNĐ)
+              </label>
+              <input
+                id="add-staff-target"
+                type="number"
+                min={0}
+                step={1000000}
+                value={monthlyTarget}
+                onChange={(e) => setMonthlyTarget(e.target.value)}
+                placeholder="500000000"
+                className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 font-mono tabular-nums"
+              />
+              <p className="text-xs text-slate-500 font-mono tabular-nums">
+                Hiển thị: {formatVND(parsedTarget)}
+              </p>
+            </div>
+          )}
+
+          {showDriverFields && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label
+                  htmlFor="add-staff-plate"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  Biển số xe
+                </label>
+                <input
+                  id="add-staff-plate"
+                  type="text"
+                  value={vehiclePlate}
+                  onChange={(e) => setVehiclePlate(e.target.value)}
+                  placeholder="51C-123.45"
+                  className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 font-mono tabular-nums"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="add-staff-capacity"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  Tải trọng tối đa (kg)
+                </label>
+                <input
+                  id="add-staff-capacity"
+                  type="number"
+                  min={1}
+                  step={100}
+                  value={vehicleCapacityKg}
+                  onChange={(e) => setVehicleCapacityKg(e.target.value)}
+                  placeholder="1500"
+                  className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 font-mono tabular-nums"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="pt-2 border-t border-slate-200 flex flex-col-reverse sm:flex-row justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="w-full sm:w-auto min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-medium text-sm cursor-pointer disabled:opacity-50"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full sm:w-auto min-h-[44px] px-5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <UserPlus className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>
+                {saving
+                  ? 'Đang lưu...'
+                  : initialInvitation
+                    ? 'Lưu thay đổi'
+                    : 'Thêm nhân sự'}
+              </span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 export default function StaffWorkspace({
   staffList,
+  staffInvitations = [],
   branchId,
   currentUserId,
   onUpdateStaff,
+  onAddStaff,
+  onDeleteInvitation,
 }: StaffWorkspaceProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<DirectoryFilter>('all');
   const [editingUser, setEditingUser] = useState<UserProfile | null>(null);
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [editingInvitation, setEditingInvitation] = useState<StaffInvitation | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<StaffInvitation | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [copiedInvId, setCopiedInvId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!revokeTarget) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !revokingId) {
+        setRevokeTarget(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [revokeTarget, revokingId]);
+
+  const openCreateStaffModal = () => {
+    setActionError(null);
+    setEditingInvitation(null);
+    setAddModalOpen(true);
+  };
+
+  const openEditInvitationModal = (inv: StaffInvitation) => {
+    setActionError(null);
+    setEditingInvitation(inv);
+    setAddModalOpen(true);
+  };
+
+  const handleCopyLoginLink = async (invId: string) => {
+    const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+    const loginUrl = `${window.location.origin}${basePath}/login`;
+    try {
+      await navigator.clipboard.writeText(loginUrl);
+      setCopiedInvId(invId);
+      setTimeout(() => {
+        setCopiedInvId((prev) => (prev === invId ? null : prev));
+      }, 2200);
+    } catch {
+      setActionError(`Vui lòng gửi đường dẫn đăng nhập cho nhân sự: ${loginUrl}`);
+    }
+  };
+
+  const handleConfirmRevokeInvitation = async () => {
+    if (!revokeTarget || !onDeleteInvitation) return;
+    setActionError(null);
+    setRevokingId(revokeTarget.id);
+    try {
+      await onDeleteInvitation(revokeTarget.id);
+      setRevokeTarget(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Không thể thu hồi lời mời nhân sự.');
+      setRevokeTarget(null);
+    } finally {
+      setRevokingId(null);
+    }
+  };
 
   const pendingUsers = useMemo(
     () => staffList.filter((u) => u.role === 'pending'),
@@ -703,10 +1161,15 @@ export default function StaffWorkspace({
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-3.5">
-          <div className="text-xs text-slate-500">Chờ duyệt quyền</div>
+          <div className="text-xs text-slate-500">Chờ duyệt & kích hoạt</div>
           <div className="text-xl font-bold text-amber-700 mt-0.5 font-mono tabular-nums">
-            {pendingUsers.length}
+            {pendingUsers.length + staffInvitations.length}
           </div>
+          {staffInvitations.length > 0 && (
+            <div className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
+              {pendingUsers.length} chờ duyệt | {staffInvitations.length} chờ Google
+            </div>
+          )}
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-3.5">
           <div className="text-xs text-slate-500">Đã khóa</div>
@@ -715,6 +1178,26 @@ export default function StaffWorkspace({
           </div>
         </div>
       </div>
+
+      {actionError && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-xl border border-red-300 bg-red-50 p-3.5 text-xs text-red-800"
+        >
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="Đóng thông báo lỗi"
+            className="min-h-[44px] min-w-[44px] -my-2 -mr-2 flex items-center justify-center text-red-700 hover:text-red-900 cursor-pointer"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {/* Khối 1: Tài khoản chờ duyệt */}
       {pendingUsers.length > 0 && (
@@ -758,6 +1241,136 @@ export default function StaffWorkspace({
         </section>
       )}
 
+      {/* Khối 1B: Nhân sự đã cấp quyền trước (Chờ đăng nhập Google lần đầu) */}
+      {staffInvitations.length > 0 && (
+        <section
+          aria-labelledby="invited-staff-heading"
+          className="bg-blue-50/50 border border-blue-200 rounded-xl p-4 sm:p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-blue-100 border border-blue-200 text-blue-800 flex items-center justify-center shrink-0">
+                <UserPlus className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h2
+                  id="invited-staff-heading"
+                  className="text-base font-bold text-slate-900"
+                >
+                  Nhân sự đã cấp quyền trước
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Khi nhân sự đăng nhập lần đầu bằng đúng Email Google, hệ thống tự kích hoạt đúng
+                  vai trò vào chi nhánh.
+                </p>
+              </div>
+            </div>
+
+            <span className="px-2.5 py-1 rounded-md border border-blue-200 bg-white text-blue-900 text-xs font-semibold font-mono tabular-nums">
+              {staffInvitations.length} chờ Google
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {staffInvitations.map((inv) => {
+              const isCopied = copiedInvId === inv.id;
+              const isBusy = revokingId === inv.id;
+              return (
+                <article
+                  key={inv.id}
+                  className="bg-white border border-blue-200 rounded-xl p-4 space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 font-semibold text-sm flex items-center justify-center shrink-0">
+                        {getInitials(inv.full_name)}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 truncate">
+                          {inv.full_name}
+                        </div>
+                        <div className="text-xs text-slate-600 flex items-center gap-1.5 truncate">
+                          <Mail className="w-3.5 h-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                          <span className="truncate">{inv.email}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <span
+                      className={`px-2 py-0.5 rounded-md border text-xs font-medium shrink-0 ${ROLE_BADGE_CLASSES[inv.role]}`}
+                    >
+                      {ROLE_LABELS[inv.role]}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                    <div className="flex items-center gap-1.5 text-slate-700">
+                      <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                      {inv.phone ? (
+                        <span className="font-mono tabular-nums">{inv.phone}</span>
+                      ) : (
+                        <span className="text-slate-500">Chưa có SĐT</span>
+                      )}
+                    </div>
+                    <div className="text-slate-700">
+                      {inv.role === 'driver' ? (
+                        <span className="font-mono tabular-nums">
+                          {inv.vehicle_plate || 'Chưa gắn biển số'} |{' '}
+                          {formatWeightKg(inv.vehicle_capacity_kg)}
+                        </span>
+                      ) : inv.role === 'sales' || inv.role === 'branch_manager' ? (
+                        <span className="font-mono tabular-nums">
+                          Chỉ tiêu: {formatVND(inv.monthly_sales_target || 0)}
+                        </span>
+                      ) : (
+                        <span>Phân quyền kho chi nhánh</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyLoginLink(inv.id)}
+                      className="flex-1 min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      {isCopied ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{isCopied ? 'Đã chép link' : 'Chép link đăng nhập'}</span>
+                    </button>
+                    {onAddStaff && (
+                      <button
+                        type="button"
+                        onClick={() => openEditInvitationModal(inv)}
+                        disabled={isBusy}
+                        className="min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Pencil className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Sửa</span>
+                      </button>
+                    )}
+                    {onDeleteInvitation && (
+                      <button
+                        type="button"
+                        onClick={() => setRevokeTarget(inv)}
+                        disabled={isBusy}
+                        className="min-h-[44px] px-3 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Thu hồi</span>
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Khối 2: Danh sách nhân sự chi nhánh */}
       <section
         aria-labelledby="staff-directory-heading"
@@ -782,27 +1395,40 @@ export default function StaffWorkspace({
               </div>
             </div>
 
-            <div className="relative w-full sm:w-80">
-              <Search
-                className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Tìm theo tên, email, số điện thoại..."
-                aria-label="Tìm nhân sự theo tên, email hoặc số điện thoại"
-                className="w-full min-h-[44px] pl-9 pr-10 rounded-lg border border-slate-300 bg-white text-sm text-slate-900"
-              />
-              {searchQuery && (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full sm:w-auto">
+              <div className="relative w-full sm:w-72">
+                <Search
+                  className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Tìm theo tên, email, số điện thoại..."
+                  aria-label="Tìm nhân sự theo tên, email hoặc số điện thoại"
+                  className="w-full min-h-[44px] pl-9 pr-10 rounded-lg border border-slate-300 bg-white text-sm text-slate-900"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Xóa từ khóa tìm kiếm"
+                    className="absolute right-0 top-0 min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+
+              {onAddStaff && (
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Xóa từ khóa tìm kiếm"
-                  className="absolute right-0 top-0 min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                  onClick={openCreateStaffModal}
+                  className="w-full sm:w-auto min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors shrink-0 cursor-pointer"
                 >
-                  <X className="w-4 h-4" aria-hidden="true" />
+                  <UserPlus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Thêm nhân sự</span>
                 </button>
               )}
             </div>
@@ -842,14 +1468,26 @@ export default function StaffWorkspace({
         </div>
 
         {filteredDirectory.length === 0 ? (
-          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
+          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-3">
             <Users className="w-8 h-8 text-slate-400 mx-auto" aria-hidden="true" />
             <p className="text-sm font-medium text-slate-700">
               Không tìm thấy nhân sự phù hợp
             </p>
             <p className="text-xs text-slate-500">
-              Thử đổi bộ lọc vai trò hoặc xóa từ khóa tìm kiếm.
+              Thử đổi bộ lọc vai trò, xóa từ khóa tìm kiếm hoặc thêm nhân sự mới.
             </p>
+            {onAddStaff && directoryUsers.length === 0 && (
+              <div>
+                <button
+                  type="button"
+                  onClick={openCreateStaffModal}
+                  className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <UserPlus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Thêm nhân sự đầu tiên</span>
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <>
@@ -1032,6 +1670,85 @@ export default function StaffWorkspace({
           onClose={() => setEditingUser(null)}
           onSave={onUpdateStaff}
         />
+      )}
+
+      {addModalOpen && onAddStaff && (
+        <StaffAddModal
+          key={editingInvitation?.id || 'new-staff'}
+          initialInvitation={editingInvitation}
+          staffList={staffList}
+          staffInvitations={staffInvitations}
+          onClose={() => {
+            setAddModalOpen(false);
+            setEditingInvitation(null);
+          }}
+          onSave={onAddStaff}
+        />
+      )}
+
+      {revokeTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          onClick={() => {
+            if (!revokingId) setRevokeTarget(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="revoke-invitation-title"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white max-w-md w-full rounded-xl border border-slate-200 p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3
+                  id="revoke-invitation-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  Thu hồi quyền nhân sự?
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  {revokeTarget.full_name} ({revokeTarget.email})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!revokingId) setRevokeTarget(null);
+                }}
+                aria-label="Đóng hộp thoại thu hồi"
+                className="min-h-[44px] min-w-[44px] -mt-2 -mr-2 flex items-center justify-center text-slate-500 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed">
+              Nếu thu hồi, email này sẽ không tự động vào chi nhánh khi đăng nhập Google lần đầu.
+            </p>
+
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRevokeTarget(null)}
+                disabled={Boolean(revokingId)}
+                className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-50"
+              >
+                Giữ lại
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmRevokeInvitation}
+                disabled={Boolean(revokingId)}
+                className="min-h-[44px] px-4 rounded-lg bg-red-600 hover:bg-red-700 disabled:bg-red-300 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{revokingId ? 'Đang thu hồi...' : 'Xác nhận Thu hồi'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
