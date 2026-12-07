@@ -639,16 +639,17 @@ export default function SalesOrderWorkspace({
   ]);
 
   const matchingCustomers = useMemo(() => {
-    if (customers.length === 0) return [];
+    const activeCustomers = customers.filter((c) => c.is_active !== false);
+    if (activeCustomers.length === 0) return [];
     const q = customerSearch.trim().toLowerCase();
     const list = q
-      ? customers.filter(
+      ? activeCustomers.filter(
           (c) =>
             c.name.toLowerCase().includes(q) ||
             c.phone.toLowerCase().includes(q) ||
             (c.address || '').toLowerCase().includes(q)
         )
-      : customers;
+      : activeCustomers;
     return list.slice(0, 8);
   }, [customers, customerSearch]);
 
@@ -2603,7 +2604,7 @@ export default function SalesOrderWorkspace({
                   }`}
                 >
                   <RotateCcw className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span>Hoàn 80%</span>
+                  <span>Hoàn hàng</span>
                 </button>
               </div>
 
@@ -2616,8 +2617,8 @@ export default function SalesOrderWorkspace({
                     : 'Gửi phiếu yêu cầu xuất bù bể vỡ chờ duyệt trước khi trừ tồn kho.')}
                 {editAction === 'return80' &&
                   (canApproveAdjustments
-                    ? 'Xử lý & duyệt trực tiếp: nhập lại hàng vào kho, hoàn 80% giá trị (ưu tiên trừ công nợ trước) và giữ 20% vào lợi nhuận.'
-                    : 'Gửi phiếu yêu cầu hoàn hàng 80% chờ duyệt trước khi nhập kho.')}
+                    ? `Xử lý & duyệt trực tiếp: nhập lại hàng vào kho, hoàn ${100 - returnFeePercent}% giá trị (ưu tiên trừ công nợ trước) và giữ ${returnFeePercent}% khấu hao vào lợi nhuận.`
+                    : 'Gửi phiếu yêu cầu hoàn hàng chờ duyệt trước khi nhập kho.')}
               </div>
 
               {editingOrder.items.length > 0 && (
