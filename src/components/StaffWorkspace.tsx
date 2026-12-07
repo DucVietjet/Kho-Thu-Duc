@@ -905,9 +905,11 @@ export default function StaffWorkspace({
                       </div>
                       <div className="flex items-center gap-2">
                         <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
-                        <span className="font-mono tabular-nums">
-                          {user.phone || 'Chưa cập nhật số điện thoại'}
-                        </span>
+                        {user.phone ? (
+                          <span className="font-mono tabular-nums">{user.phone}</span>
+                        ) : (
+                          <span className="text-slate-500">Chưa cập nhật số điện thoại</span>
+                        )}
                       </div>
                     </div>
 
@@ -980,8 +982,12 @@ export default function StaffWorkspace({
                               {ROLE_LABELS[user.role]}
                             </span>
                           </td>
-                          <td className="py-3.5 px-4 whitespace-nowrap font-mono tabular-nums text-xs text-slate-700">
-                            {user.phone || 'Chưa cập nhật'}
+                          <td className="py-3.5 px-4 whitespace-nowrap text-xs text-slate-700">
+                            {user.phone ? (
+                              <span className="font-mono tabular-nums">{user.phone}</span>
+                            ) : (
+                              <span className="text-slate-500">Chưa cập nhật</span>
+                            )}
                           </td>
                           <td className="py-3.5 px-4">
                             {renderRoleMetric(user)}

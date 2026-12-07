@@ -769,7 +769,7 @@ BEGIN
   FROM public.user_profiles
   WHERE id = p_driver_id
     AND branch_id = v_order.branch_id
-    AND role = 'driver'
+    AND role IN ('driver', 'branch_manager')
     AND is_active = true;
 
   IF NOT FOUND THEN
@@ -861,10 +861,10 @@ BEGIN
 
   SELECT * INTO v_driver
   FROM public.user_profiles
-  WHERE id = p_driver_id AND role = 'driver' AND is_active = true;
+  WHERE id = p_driver_id AND role IN ('driver', 'branch_manager') AND is_active = true;
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Tài khoản tài xế không hợp lệ hoặc đã bị khóa';
+    RAISE EXCEPTION 'Tài khoản người giao hàng không hợp lệ hoặc đã bị khóa';
   END IF;
 
   SELECT * INTO v_order
@@ -876,7 +876,8 @@ BEGIN
     RAISE EXCEPTION 'Không tìm thấy đơn hàng';
   END IF;
 
-  IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id OR v_order.driver_id IS DISTINCT FROM p_driver_id THEN
+  IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id
+     OR (v_driver.role <> 'branch_manager' AND v_order.driver_id IS DISTINCT FROM p_driver_id) THEN
     RAISE EXCEPTION 'Đơn hàng không được giao cho tài xế này';
   END IF;
 
@@ -934,10 +935,10 @@ BEGIN
 
   SELECT * INTO v_driver
   FROM public.user_profiles
-  WHERE id = p_driver_id AND role = 'driver' AND is_active = true;
+  WHERE id = p_driver_id AND role IN ('driver', 'branch_manager') AND is_active = true;
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Tài khoản tài xế không hợp lệ hoặc đã bị khóa';
+    RAISE EXCEPTION 'Tài khoản người giao hàng không hợp lệ hoặc đã bị khóa';
   END IF;
 
   SELECT * INTO v_order
@@ -949,7 +950,8 @@ BEGIN
     RAISE EXCEPTION 'Không tìm thấy đơn hàng';
   END IF;
 
-  IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id OR v_order.driver_id IS DISTINCT FROM p_driver_id THEN
+  IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id
+     OR (v_driver.role <> 'branch_manager' AND v_order.driver_id IS DISTINCT FROM p_driver_id) THEN
     RAISE EXCEPTION 'Bạn không phải tài xế phụ trách đơn hàng này';
   END IF;
 
@@ -2559,10 +2561,6 @@ CREATE POLICY "Manager reads branch and pending profiles"
   ON user_profiles FOR SELECT TO authenticated
   USING (
     public.current_user_role() = 'branch_manager'
-    AND (
-      branch_id = public.current_user_branch_id()
-      OR (role = 'pending' AND branch_id IS NULL)
-    )
   );
 
 CREATE POLICY "Warehouse reads active branch drivers"
@@ -2570,7 +2568,7 @@ CREATE POLICY "Warehouse reads active branch drivers"
   USING (
     public.current_user_role() = 'warehouse'
     AND branch_id = public.current_user_branch_id()
-    AND role = 'driver'
+    AND role IN ('driver', 'branch_manager')
     AND is_active = true
   );
 
@@ -2578,17 +2576,9 @@ CREATE POLICY "Manager updates branch and pending profiles"
   ON user_profiles FOR UPDATE TO authenticated
   USING (
     public.current_user_role() = 'branch_manager'
-    AND (
-      branch_id = public.current_user_branch_id()
-      OR (role = 'pending' AND branch_id IS NULL)
-    )
   )
   WITH CHECK (
     public.current_user_role() = 'branch_manager'
-    AND (
-      branch_id = public.current_user_branch_id()
-      OR branch_id IS NULL
-    )
   );
 
 -- 18.3 products & product_costs (tách giá vốn chỉ cho Trưởng chi nhánh)

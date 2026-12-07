@@ -371,7 +371,10 @@ export default function BranchOperationsApp() {
   } = effectiveSnapshot;
 
   const drivers = useMemo(
-    () => staffList.filter((s) => s.role === 'driver' && s.is_active !== false),
+    () =>
+      staffList.filter(
+        (s) => (s.role === 'driver' || s.role === 'branch_manager') && s.is_active !== false
+      ),
     [staffList]
   );
 
@@ -1075,8 +1078,9 @@ export default function BranchOperationsApp() {
               <div className="font-bold text-sm text-slate-900 truncate">
                 {branch?.name || 'Chi nhánh Kho Thủ Đức'}
               </div>
-              <div className="flex items-center gap-2 text-xs text-slate-500 font-mono truncate">
-                <span>Mã chi nhánh: {branch?.code || 'Đang tải'}</span>
+              <div className="flex items-center gap-2 text-xs text-slate-500 truncate">
+                <span>Mã chi nhánh:</span>
+                <span className="font-mono font-semibold text-slate-700">{branch?.code || 'Đang tải'}</span>
                 {isManager && (
                   <button
                     type="button"

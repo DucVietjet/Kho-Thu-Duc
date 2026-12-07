@@ -342,7 +342,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionMatrix> = {
     canCreateEditOrders: true,
     canApproveReturnsAndBreakage: true,
     canWarehouseExportImport: true,
-    canDeliverAndUploadPOD: false,
+    canDeliverAndUploadPOD: true,
     canViewCostAndProfit: true,
     canViewExecutiveReport: true,
     canManageUsers: true,

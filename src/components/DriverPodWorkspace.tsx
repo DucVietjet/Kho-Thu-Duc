@@ -628,13 +628,14 @@ export default function DriverPodWorkspace({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [lightboxImage]);
 
-  const isDriverRole = currentUser.role === 'driver';
+  const isStrictDriver = currentUser.role === 'driver';
+  const isDriverRole = isStrictDriver || currentUser.role === 'branch_manager';
   const productsById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
 
   const driverFilterOptions = useMemo(() => {
     const map = new Map<string, string>();
     for (const d of drivers) {
-      if (d.role === 'driver') {
+      if (d.role === 'driver' || d.role === 'branch_manager') {
         map.set(d.id, d.full_name);
       }
     }
@@ -649,14 +650,14 @@ export default function DriverPodWorkspace({
   }, [drivers, orders]);
 
   const scopedOrders = useMemo(() => {
-    if (isDriverRole) {
+    if (isStrictDriver) {
       return orders.filter((o) => o.driver_id === currentUser.id);
     }
     if (driverFilter === 'all') {
       return orders;
     }
     return orders.filter((o) => o.driver_id === driverFilter);
-  }, [isDriverRole, orders, currentUser.id, driverFilter]);
+  }, [isStrictDriver, orders, currentUser.id, driverFilter]);
 
   const pendingAcceptOrders = useMemo(
     () => scopedOrders.filter((o) => o.status === 'dispatched'),
