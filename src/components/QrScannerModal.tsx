@@ -321,7 +321,7 @@ export default function QrScannerModal({
       >
         <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
+            <div className="w-9 h-9 rounded-lg bg-[#31C3E3] text-slate-950 flex items-center justify-center shrink-0">
               <QrCode className="w-5 h-5" aria-hidden="true" />
             </div>
             <div className="min-w-0">
@@ -401,7 +401,7 @@ export default function QrScannerModal({
               </div>
               <button
                 type="submit"
-                className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer shrink-0"
+                className="min-h-[44px] px-4 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] text-slate-950 text-xs font-semibold cursor-pointer shrink-0"
               >
                 Tra cứu mã
               </button>
@@ -434,7 +434,7 @@ export default function QrScannerModal({
           {scanResult?.type === 'order_qr' && (
             <div
               role="status"
-              className="rounded-xl border border-blue-200 bg-blue-50 p-4 text-xs text-blue-900"
+              className="rounded-xl border border-[#99E2F3] bg-[#ECFBFE] p-4 text-xs text-[#0C4A6E]"
             >
               Đã quét mã đơn hàng <strong className="font-mono">{scanResult.orderCode}</strong>. Vui lòng nhập mã SKU hoặc mã lô gạch (<span className="font-mono">TILE:SKU:LOT</span>) để xem tồn kho.
             </div>
@@ -538,7 +538,7 @@ export default function QrScannerModal({
                             </div>
                             <div className="text-xs font-mono tabular-nums text-slate-700">
                               Thực tế: <strong>{lot.qty_on_hand}</strong> | Đã giữ:{' '}
-                              <span className="text-blue-700">{lot.qty_reserved}</span> | Khả dụng:{' '}
+                              <span className="text-[#0E7490] font-semibold">{lot.qty_reserved}</span> | Khả dụng:{' '}
                               <strong className={available > 0 ? 'text-emerald-700' : 'text-red-700'}>
                                 {available} thùng ({(available * scanResult.product.sqm_per_box).toFixed(1)} m²)
                               </strong>

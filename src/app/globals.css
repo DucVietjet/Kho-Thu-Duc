@@ -1,9 +1,13 @@
 @import "tailwindcss";
 
 :root {
-  --color-primary: #334155;
-  --color-on-primary: #ffffff;
-  --color-accent: #059669;
+  --color-primary: #31c3e3;
+  --color-primary-hover: #22b2d3;
+  --color-primary-dark: #0e7490;
+  --color-primary-soft: #ecfbfe;
+  --color-primary-border: #99e2f3;
+  --color-on-primary: #082f49;
+  --color-accent: #31c3e3;
   --color-background: #f8fafc;
   --color-foreground: #0f172a;
   --color-card: #ffffff;

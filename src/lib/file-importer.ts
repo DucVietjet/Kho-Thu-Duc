@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import type { CustomerType } from '@/types/domain';
+import type { CustomerType, ProductCategory, ProductGroupCode } from '@/types/domain';
 import type {
   BulkCustomerUpsertInput,
   BulkProductUpsertInput,
@@ -64,6 +64,9 @@ export const PDF_NO_TEXT_ERROR =
 const PRODUCT_FIELD_ALIASES = {
   sku: ['ma sku', 'sku', 'ma sp', 'ma san pham', 'ma gach', 'ma hang', 'product code', 'code'],
   name: ['ten gach', 'ten san pham', 'ten sp', 'ten hang', 'ten', 'san pham', 'product name', 'name'],
+  product_category: ['dang hang', 'dang san pham', 'loai hang', 'loai hang hoa', 'nganh hang', 'category'],
+  product_group: ['nhom hang', 'nhom gach', 'nhom', 'group'],
+  unit_label: ['don vi tinh', 'don vi', 'dvt', 'unit'],
   size_label: ['kich thuoc', 'quy cach', 'kho gach', 'size', 'size label', 'dimension'],
   material: ['chat lieu', 'vat lieu', 'xuong gach', 'loai xuong', 'material'],
   surface: ['be mat', 'men', 'loai men', 'surface', 'finish'],
@@ -71,7 +74,7 @@ const PRODUCT_FIELD_ALIASES = {
   pieces_per_box: ['vien thung', 'vien hop', 'so vien', 'pieces per box', 'pieces', 'pcs'],
   weight_kg_per_box: ['kg thung', 'trong luong', 'can nang', 'khoi luong', 'weight kg per box', 'weight', 'kg'],
   retail_price: ['gia le', 'gia ban le', 'gia niem yet', 'don gia', 'retail price', 'retail'],
-  contractor_price: ['gia tho', 'gia si', 'gia thau', 'gia dai ly', 'contractor price', 'contractor'],
+  contractor_price: ['gia tho', 'gia cua hang', 'gia si', 'gia thau', 'gia dai ly', 'contractor price', 'contractor'],
   cost_price: ['gia von', 'gia nhap', 'gia goc', 'cost price', 'cost'],
   lot_code: ['ma lo', 'so lo', 'lo', 'lot code', 'lot'],
   shade_tone: ['tone mau', 'ma mau', 'sac do', 'cal', 'shade tone', 'shade', 'tone'],
@@ -81,9 +84,11 @@ const PRODUCT_FIELD_ALIASES = {
 } as const;
 
 const CUSTOMER_FIELD_ALIASES = {
-  name: ['ten khach hang', 'ten kh', 'khach hang', 'ho ten', 'ho va ten', 'ten', 'customer name', 'name'],
+  name: ['ten cua hang', 'cua hang', 'ten khach hang', 'ten kh', 'khach hang', 'ho ten', 'ho va ten', 'ten', 'customer name', 'name'],
   phone: ['so dien thoai', 'dien thoai', 'sdt', 'dt', 'phone', 'mobile', 'tel'],
   address: ['dia chi', 'noi giao', 'cong trinh', 'address'],
+  tax_code: ['ma so thue', 'mst', 'tax code'],
+  contact_name: ['nguoi lien he', 'lien he', 'chu cua hang', 'contact name'],
   customer_type: ['loai khach', 'loai khach hang', 'nhom khach', 'nhom kh', 'phan loai', 'customer type', 'type'],
   external_ref_id: ['ma kh', 'ma khach hang', 'ma he thong', 'external ref id', 'external id'],
 } as const;
@@ -614,6 +619,39 @@ function readOptionalValidatedNumber(
   return rule.integer ? Math.trunc(parsed) : parsed;
 }
 
+function parseProductCategoryAndGroup(
+  rawCat: string,
+  rawGroup: string
+): { category?: ProductCategory; group?: ProductGroupCode } {
+  const normCat = normalizeHeaderKey(rawCat);
+  const normGrp = normalizeHeaderKey(rawGroup).toUpperCase().replace(/^NHOM\s+/, '').trim();
+
+  let category: ProductCategory | undefined;
+  if (normCat.includes('ve sinh') || normCat.includes('tbvs') || normCat.includes('sanitary')) {
+    category = 'sanitary_ware';
+  } else if (normCat.includes('gach') || normCat.includes('tile')) {
+    category = 'architectural_tile';
+  }
+
+  let group: ProductGroupCode | undefined;
+  if (normGrp === 'TBVS' || normGrp.includes('VE SINH')) {
+    category = 'sanitary_ware';
+    group = 'TBVS';
+  } else if (normGrp === 'I' || normGrp === '1') {
+    group = 'I';
+  } else if (normGrp === 'II' || normGrp === '2') {
+    group = 'II';
+  } else if (normGrp === 'III' || normGrp === '3') {
+    group = 'III';
+  } else if (normGrp === 'IV' || normGrp === '4') {
+    group = 'IV';
+  } else if (normGrp === 'V' || normGrp === '5') {
+    group = 'V';
+  }
+
+  return { category, group };
+}
+
 /**
  * Ánh xạ và kiểm lỗi danh sách sản phẩm (+ tùy chọn lô gạch) từ Excel/PDF.
  */
@@ -640,6 +678,10 @@ export function mapProductImportRows(
     const rawSize = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.size_label));
     const rawMaterial = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.material));
     const rawSurface = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.surface));
+    const rawCategory = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.product_category));
+    const rawGroup = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.product_group));
+    const rawUnit = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.unit_label));
+    const parsedCatGroup = parseProductCategoryAndGroup(rawCategory, rawGroup);
     const lotCode = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.lot_code)).toUpperCase();
     const shadeTone = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.shade_tone));
 
@@ -730,6 +772,13 @@ export function mapProductImportRows(
       ? {
           sku,
           ...(name ? { name } : {}),
+          ...(parsedCatGroup.category !== undefined
+            ? { product_category: parsedCatGroup.category }
+            : {}),
+          ...(parsedCatGroup.group !== undefined
+            ? { product_group: parsedCatGroup.group }
+            : {}),
+          ...(rawUnit ? { unit_label: rawUnit } : {}),
           ...(rawSize ? { size_label: rawSize } : {}),
           ...(rawMaterial ? { material: rawMaterial } : {}),
           ...(rawSurface ? { surface: rawSurface } : {}),
@@ -746,6 +795,13 @@ export function mapProductImportRows(
       : {
           sku,
           name,
+          ...(parsedCatGroup.category !== undefined
+            ? { product_category: parsedCatGroup.category }
+            : {}),
+          ...(parsedCatGroup.group !== undefined
+            ? { product_group: parsedCatGroup.group }
+            : {}),
+          ...(rawUnit ? { unit_label: rawUnit } : {}),
           size_label: rawSize || extractSizeLabelFromName(name),
           material: rawMaterial || 'Porcelain',
           surface: rawSurface || 'Bóng kiếng',
@@ -813,6 +869,8 @@ export function mapCustomerImportRows(
     const normalizedPhone = normalizeVietnamPhone(pickField(lookup, CUSTOMER_FIELD_ALIASES.phone));
     const isExistingPhone = Boolean(normalizedPhone && normalizedExistingPhones.has(normalizedPhone));
     const address = stringifyValue(pickField(lookup, CUSTOMER_FIELD_ALIASES.address));
+    const taxCode = stringifyValue(pickField(lookup, CUSTOMER_FIELD_ALIASES.tax_code));
+    const contactName = stringifyValue(pickField(lookup, CUSTOMER_FIELD_ALIASES.contact_name));
     const rawCustomerType = pickField(lookup, CUSTOMER_FIELD_ALIASES.customer_type);
     const customerType = !isBlankValue(rawCustomerType)
       ? mapCustomerType(rawCustomerType)
@@ -846,6 +904,12 @@ export function mapCustomerImportRows(
     }
     if (address) {
       data.address = address;
+    }
+    if (taxCode) {
+      data.tax_code = taxCode;
+    }
+    if (contactName) {
+      data.contact_name = contactName;
     }
     if (externalRefId) {
       data.external_ref_id = externalRefId;
@@ -932,16 +996,15 @@ export function buildSampleProductWorkbook(includeCostPrice = true): ArrayBuffer
  * Tạo file Excel mẫu (.xlsx) cho danh sách khách hàng / nhà thầu.
  */
 export function buildSampleCustomerWorkbook(): ArrayBuffer {
-  const headers = ['Tên khách hàng', 'Số điện thoại', 'Địa chỉ', 'Loại khách'];
+  const headers = ['Tên cửa hàng', 'Số điện thoại', 'Địa chỉ', 'Mã số thuế', 'Người liên hệ'];
   const rows = [
-    ['Anh Minh (Thầu)', '0909888777', '88 Đường Số 12, P. Trường Thọ, TP. Thủ Đức', 'Thầu xây dựng'],
-    ['Chị Hương', '0918222333', '12 Đỗ Xuân Hợp, P. Phước Long B, TP. Thủ Đức', 'Chủ nhà'],
-    ['KTS Hoàng Tuấn', '0938555666', '45 Thảo Điền, TP. Thủ Đức', 'Thiết kế / KTS'],
-    ['Công ty Xây dựng An Phát', '0903777999', '210 Phạm Văn Đồng, TP. Thủ Đức', 'Dự án / Công ty'],
+    ['Cửa hàng VLXD Minh Phát', '0909888777', '88 Đường Số 12, P. Trường Thọ, TP. Thủ Đức', '0312345678', 'Anh Minh'],
+    ['Cửa hàng Gạch Men Hoàng Anh', '0918222333', '12 Đỗ Xuân Hợp, P. Phước Long B, TP. Thủ Đức', '0309876543', 'Chị Hương'],
+    ['Showroom Nội thất Thủ Đức', '0938555666', '45 Thảo Điền, TP. Thủ Đức', '', 'Anh Tuấn'],
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet([headers, ...rows]);
   const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'KhachHang');
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'DanhSachCuaHang');
   return XLSX.write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
 }

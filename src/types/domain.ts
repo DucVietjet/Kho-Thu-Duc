@@ -1,4 +1,18 @@
-export type UserRole = 'branch_manager' | 'sales' | 'warehouse' | 'driver' | 'pending';
+export type UserRole =
+  | 'branch_manager'
+  | 'accountant'
+  | 'sales'
+  | 'warehouse'
+  | 'driver'
+  | 'pending';
+
+export type ProductCategory = 'architectural_tile' | 'sanitary_ware';
+
+export type ArchitecturalTileGroup = 'I' | 'II' | 'III' | 'IV' | 'V';
+
+export type ProductGroupCode = ArchitecturalTileGroup | 'TBVS';
+
+export type InvoiceType = 'store' | 'consumer';
 
 export type OrderStatus =
   | 'draft_ai'
@@ -61,6 +75,9 @@ export interface TileProduct {
   id: string;
   sku: string;
   name: string;
+  product_category?: ProductCategory;
+  product_group?: ProductGroupCode;
+  unit_label?: string;
   size_label: string;
   material: string;
   surface: string;
@@ -93,10 +110,13 @@ export interface Customer {
   name: string;
   phone: string;
   address?: string;
+  tax_code?: string;
+  contact_name?: string;
   customer_type: CustomerType;
   assigned_sales_id?: string;
   debt_balance: number;
   external_ref_id?: string;
+  is_active?: boolean;
   created_at: string;
 }
 
@@ -161,6 +181,7 @@ export interface Order {
   driver_name?: string;
   status: OrderStatus;
   source: 'manual' | 'zalo_ai';
+  invoice_type?: InvoiceType;
   zalo_raw_message?: string;
   total_amount: number;
   deposit_amount: number;
@@ -266,6 +287,59 @@ export interface CashflowTransaction {
   created_at?: string;
 }
 
+export interface MonthlySalesTarget {
+  id: string;
+  branch_id: string;
+  target_month: string; // 'YYYY-MM'
+  sales_id?: string; // undefined = chỉ tiêu toàn chi nhánh
+  target_amount: number;
+  updated_by?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type TaxType = 'vat_out' | 'vat_in' | 'cit' | 'license' | 'other';
+
+export type TaxStatus = 'draft' | 'declared' | 'paid';
+
+export interface TaxRecord {
+  id: string;
+  branch_id: string;
+  period_key: string;
+  tax_type: TaxType;
+  tax_rate: number;
+  taxable_amount: number;
+  tax_amount: number;
+  status: TaxStatus;
+  reference_code?: string;
+  note?: string;
+  due_date?: string;
+  paid_at?: string;
+  created_by?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type ExpenseRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ExpenseRequest {
+  id: string;
+  branch_id: string;
+  expense_type: BranchExpenseType;
+  amount: number;
+  payment_method: Exclude<PaymentMethod, 'card'>;
+  expense_date: string;
+  description: string;
+  status: ExpenseRequestStatus;
+  requested_by?: string;
+  requested_by_name?: string;
+  reviewed_by?: string;
+  reviewed_by_name?: string;
+  review_note?: string;
+  reviewed_at?: string;
+  created_at: string;
+}
+
 export interface AuditLog {
   id: string;
   branch_id?: string;
@@ -306,10 +380,43 @@ export interface InventoryTransaction {
 
 export const ROLE_LABELS: Record<UserRole, string> = {
   branch_manager: 'Trưởng chi nhánh',
+  accountant: 'Kế toán',
   sales: 'Nhân viên kinh doanh',
   warehouse: 'Thủ kho',
   driver: 'Tài xế giao hàng',
   pending: 'Chờ duyệt quyền',
+};
+
+export const PRODUCT_CATEGORY_LABELS: Record<ProductCategory, string> = {
+  architectural_tile: 'Gạch kiến trúc',
+  sanitary_ware: 'Thiết bị vệ sinh',
+};
+
+export const ARCHITECTURAL_GROUPS: ArchitecturalTileGroup[] = ['I', 'II', 'III', 'IV', 'V'];
+
+export const INVOICE_TYPE_LABELS: Record<InvoiceType, string> = {
+  store: 'Hóa đơn Cửa hàng',
+  consumer: 'Hóa đơn Người tiêu dùng',
+};
+
+export const TAX_TYPE_LABELS: Record<TaxType, string> = {
+  vat_out: 'Thuế GTGT đầu ra',
+  vat_in: 'Thuế GTGT đầu vào',
+  cit: 'Thuế TNDN',
+  license: 'Lệ phí môn bài',
+  other: 'Thuế & phí khác',
+};
+
+export const TAX_STATUS_LABELS: Record<TaxStatus, string> = {
+  draft: 'Nháp',
+  declared: 'Đã kê khai',
+  paid: 'Đã nộp NSNN',
+};
+
+export const EXPENSE_REQUEST_STATUS_LABELS: Record<ExpenseRequestStatus, string> = {
+  pending: 'Chờ Kế toán duyệt',
+  approved: 'Đã duyệt chi',
+  rejected: 'Từ chối',
 };
 
 export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
@@ -322,10 +429,10 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
 };
 
 export const CUSTOMER_TYPE_LABELS: Record<CustomerType, string> = {
-  homeowner: 'Chủ nhà',
-  contractor: 'Thầu xây dựng',
-  designer: 'Thiết kế / KTS',
-  project: 'Dự án / Công ty',
+  homeowner: 'Người tiêu dùng',
+  contractor: 'Cửa hàng',
+  designer: 'Cửa hàng / Đối tác',
+  project: 'Cửa hàng / Dự án',
 };
 
 export const EXPENSE_TYPE_LABELS: Record<BranchExpenseType, string> = {
@@ -342,6 +449,7 @@ export interface PermissionMatrix {
   canCreateEditOrders: boolean;
   canApproveReturnsAndBreakage: boolean;
   canWarehouseExportImport: boolean;
+  canViewInventory: boolean;
   canDeliverAndUploadPOD: boolean;
   canViewCostAndProfit: boolean;
   canViewExecutiveReport: boolean;
@@ -349,6 +457,9 @@ export interface PermissionMatrix {
   canViewDebts: boolean;
   canManageStaff: boolean;
   canImportCatalog: boolean;
+  canManageStoresAndTax: boolean;
+  canApproveExpenseRequests: boolean;
+  canCreateExpenseRequest: boolean;
 }
 
 export const ROLE_PERMISSIONS: Record<UserRole, PermissionMatrix> = {
@@ -357,6 +468,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionMatrix> = {
     canCreateEditOrders: true,
     canApproveReturnsAndBreakage: true,
     canWarehouseExportImport: true,
+    canViewInventory: true,
     canDeliverAndUploadPOD: true,
     canViewCostAndProfit: true,
     canViewExecutiveReport: true,
@@ -364,12 +476,16 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionMatrix> = {
     canViewDebts: true,
     canManageStaff: true,
     canImportCatalog: true,
+    canManageStoresAndTax: true,
+    canApproveExpenseRequests: true,
+    canCreateExpenseRequest: true,
   },
-  sales: {
-    canUseZaloAI: true,
-    canCreateEditOrders: true,
+  accountant: {
+    canUseZaloAI: false,
+    canCreateEditOrders: false,
     canApproveReturnsAndBreakage: false,
     canWarehouseExportImport: false,
+    canViewInventory: true,
     canDeliverAndUploadPOD: false,
     canViewCostAndProfit: false,
     canViewExecutiveReport: false,
@@ -377,12 +493,33 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionMatrix> = {
     canViewDebts: true,
     canManageStaff: false,
     canImportCatalog: false,
+    canManageStoresAndTax: true,
+    canApproveExpenseRequests: true,
+    canCreateExpenseRequest: true,
+  },
+  sales: {
+    canUseZaloAI: true,
+    canCreateEditOrders: true,
+    canApproveReturnsAndBreakage: true,
+    canWarehouseExportImport: false,
+    canViewInventory: true,
+    canDeliverAndUploadPOD: true,
+    canViewCostAndProfit: false,
+    canViewExecutiveReport: false,
+    canManageUsers: false,
+    canViewDebts: true,
+    canManageStaff: false,
+    canImportCatalog: false,
+    canManageStoresAndTax: false,
+    canApproveExpenseRequests: false,
+    canCreateExpenseRequest: true,
   },
   warehouse: {
     canUseZaloAI: false,
     canCreateEditOrders: false,
     canApproveReturnsAndBreakage: false,
     canWarehouseExportImport: true,
+    canViewInventory: true,
     canDeliverAndUploadPOD: false,
     canViewCostAndProfit: false,
     canViewExecutiveReport: false,
@@ -390,12 +527,16 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionMatrix> = {
     canViewDebts: false,
     canManageStaff: false,
     canImportCatalog: false,
+    canManageStoresAndTax: false,
+    canApproveExpenseRequests: false,
+    canCreateExpenseRequest: true,
   },
   driver: {
     canUseZaloAI: false,
     canCreateEditOrders: false,
     canApproveReturnsAndBreakage: false,
     canWarehouseExportImport: false,
+    canViewInventory: false,
     canDeliverAndUploadPOD: true,
     canViewCostAndProfit: false,
     canViewExecutiveReport: false,
@@ -403,12 +544,16 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionMatrix> = {
     canViewDebts: false,
     canManageStaff: false,
     canImportCatalog: false,
+    canManageStoresAndTax: false,
+    canApproveExpenseRequests: false,
+    canCreateExpenseRequest: true,
   },
   pending: {
     canUseZaloAI: false,
     canCreateEditOrders: false,
     canApproveReturnsAndBreakage: false,
     canWarehouseExportImport: false,
+    canViewInventory: false,
     canDeliverAndUploadPOD: false,
     canViewCostAndProfit: false,
     canViewExecutiveReport: false,
@@ -416,5 +561,8 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionMatrix> = {
     canViewDebts: false,
     canManageStaff: false,
     canImportCatalog: false,
+    canManageStoresAndTax: false,
+    canApproveExpenseRequests: false,
+    canCreateExpenseRequest: false,
   },
 };

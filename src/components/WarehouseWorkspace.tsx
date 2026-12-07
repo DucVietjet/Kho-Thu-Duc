@@ -2,9 +2,14 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
+  ARCHITECTURAL_GROUPS,
+  ArchitecturalTileGroup,
   InventoryTransaction,
   ORDER_STATUS_LABELS,
   Order,
+  PRODUCT_CATEGORY_LABELS,
+  ProductCategory,
+  ProductGroupCode,
   TileLot,
   TileProduct,
   UserProfile,
@@ -36,6 +41,9 @@ export interface SaveWarehouseProductPayload {
   productId?: string;
   sku: string;
   name: string;
+  product_category?: ProductCategory;
+  product_group?: ProductGroupCode;
+  unit_label?: string;
   size_label: string;
   material: string;
   surface: string;
@@ -59,6 +67,7 @@ interface WarehouseWorkspaceProps {
   drivers: UserProfile[];
   activeDriverLoads: Record<string, number>;
   canImportCatalog?: boolean;
+  readOnlyInventory?: boolean;
   onConfirmExport: (orderId: string, driverId: string) => Promise<void> | void;
   onImportStock: (
     lotId: string,
@@ -336,6 +345,7 @@ export default function WarehouseWorkspace({
   drivers,
   activeDriverLoads,
   canImportCatalog = false,
+  readOnlyInventory = false,
   onConfirmExport,
   onImportStock,
   onStocktakeAdjust,
@@ -347,7 +357,9 @@ export default function WarehouseWorkspace({
   qrLotSelection,
   onQrLotSelectionConsumed,
 }: WarehouseWorkspaceProps) {
-  const [subTab, setSubTab] = useState<WarehouseTab>('export_queue');
+  const [subTab, setSubTab] = useState<WarehouseTab>(
+    readOnlyInventory ? 'stock_lots' : 'export_queue'
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyLowStock, setOnlyLowStock] = useState(false);
   const [lastQrLotSeq, setLastQrLotSeq] = useState(0);
@@ -386,11 +398,16 @@ export default function WarehouseWorkspace({
   const [adjustReason, setAdjustReason] = useState('');
   const [savingAdjust, setSavingAdjust] = useState(false);
 
-  // Danh mục mã gạch (Thêm / Sửa / Xóa)
+  // Danh mục hàng hóa (Thêm / Sửa / Xóa)
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogStatusFilter, setCatalogStatusFilter] = useState<'all' | 'active' | 'archived'>('all');
+  const [catalogCategoryFilter, setCatalogCategoryFilter] = useState<'all' | ProductCategory>('all');
+  const [catalogGroupFilter, setCatalogGroupFilter] = useState<'all' | ArchitecturalTileGroup>('all');
   const [productModalOpen, setProductModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<TileProduct | null>(null);
+  const [formCategory, setFormCategory] = useState<ProductCategory>('architectural_tile');
+  const [formGroup, setFormGroup] = useState<ProductGroupCode>('I');
+  const [formUnitLabel, setFormUnitLabel] = useState('Thùng');
   const [formSku, setFormSku] = useState('');
   const [formName, setFormName] = useState('');
   const [formSizeLabel, setFormSizeLabel] = useState('60x60');
@@ -448,7 +465,12 @@ export default function WarehouseWorkspace({
   const lotsById = useMemo(() => new Map(lots.map((l) => [l.id, l])), [lots]);
 
   const activeDrivers = useMemo(
-    () => drivers.filter((d) => d.role === 'driver' && d.is_active !== false),
+    () =>
+      drivers.filter(
+        (d) =>
+          (d.role === 'driver' || d.role === 'sales' || d.role === 'branch_manager') &&
+          d.is_active !== false
+      ),
     [drivers]
   );
   const driversById = useMemo(
@@ -509,15 +531,23 @@ export default function WarehouseWorkspace({
     return products
       .filter((p) => {
         const isActive = p.is_active !== false;
+        const cat: ProductCategory =
+          p.product_category === 'sanitary_ware' ? 'sanitary_ware' : 'architectural_tile';
+        const grp = p.product_group || (cat === 'sanitary_ware' ? 'TBVS' : 'I');
         if (catalogStatusFilter === 'active' && !isActive) return false;
         if (catalogStatusFilter === 'archived' && isActive) return false;
+        if (catalogCategoryFilter !== 'all' && cat !== catalogCategoryFilter) return false;
+        if (catalogCategoryFilter !== 'sanitary_ware' && catalogGroupFilter !== 'all' && grp !== catalogGroupFilter) {
+          return false;
+        }
         if (!q) return true;
         return (
           p.sku.toLowerCase().includes(q) ||
           p.name.toLowerCase().includes(q) ||
           p.size_label.toLowerCase().includes(q) ||
           p.material.toLowerCase().includes(q) ||
-          p.surface.toLowerCase().includes(q)
+          p.surface.toLowerCase().includes(q) ||
+          String(grp).toLowerCase().includes(q)
         );
       })
       .sort((a, b) => {
@@ -526,7 +556,7 @@ export default function WarehouseWorkspace({
         if (aActive !== bActive) return aActive - bActive;
         return a.sku.localeCompare(b.sku, 'vi');
       });
-  }, [products, catalogSearch, catalogStatusFilter]);
+  }, [products, catalogSearch, catalogStatusFilter, catalogCategoryFilter, catalogGroupFilter]);
 
   const totalBoxes = useMemo(() => lots.reduce((s, l) => s + l.qty_on_hand, 0), [lots]);
   const totalReserved = useMemo(() => lots.reduce((s, l) => s + l.qty_reserved, 0), [lots]);
@@ -615,6 +645,9 @@ export default function WarehouseWorkspace({
 
   const openCreateProductModal = () => {
     setEditingProduct(null);
+    setFormCategory('architectural_tile');
+    setFormGroup('I');
+    setFormUnitLabel('Thùng');
     setFormSku('');
     setFormName('');
     setFormSizeLabel('60x60');
@@ -635,7 +668,12 @@ export default function WarehouseWorkspace({
   };
 
   const openEditProductModal = (product: TileProduct) => {
+    const cat: ProductCategory =
+      product.product_category === 'sanitary_ware' ? 'sanitary_ware' : 'architectural_tile';
     setEditingProduct(product);
+    setFormCategory(cat);
+    setFormGroup(product.product_group || (cat === 'sanitary_ware' ? 'TBVS' : 'I'));
+    setFormUnitLabel(product.unit_label || (cat === 'sanitary_ware' ? 'Bộ' : 'Thùng'));
     setFormSku(product.sku);
     setFormName(product.name);
     setFormSizeLabel(product.size_label);
@@ -663,16 +701,16 @@ export default function WarehouseWorkspace({
 
     const cleanSku = formSku.trim().toUpperCase();
     const cleanName = formName.trim();
-    const cleanSize = formSizeLabel.trim();
-    const cleanMaterial = formMaterial.trim();
-    const cleanSurface = formSurface.trim();
+    const cleanSize = formSizeLabel.trim() || (formCategory === 'sanitary_ware' ? 'Tiêu chuẩn' : '');
+    const cleanMaterial = formMaterial.trim() || (formCategory === 'sanitary_ware' ? 'Sứ vệ sinh' : '');
+    const cleanSurface = formSurface.trim() || (formCategory === 'sanitary_ware' ? 'Men nano' : '');
 
     if (!cleanSku) {
-      setProductFormError('Vui lòng nhập mã SKU gạch.');
+      setProductFormError('Vui lòng nhập mã SKU hàng hóa.');
       return;
     }
     if (!cleanName) {
-      setProductFormError('Vui lòng nhập tên sản phẩm gạch.');
+      setProductFormError('Vui lòng nhập tên sản phẩm.');
       return;
     }
     if (!cleanSize || !cleanMaterial || !cleanSurface) {
@@ -684,34 +722,34 @@ export default function WarehouseWorkspace({
       (p) => p.sku.trim().toUpperCase() === cleanSku && p.id !== editingProduct?.id
     );
     if (duplicateSku) {
-      setProductFormError(`Mã gạch "${cleanSku}" đã tồn tại trong danh mục chi nhánh.`);
+      setProductFormError(`Mã hàng "${cleanSku}" đã tồn tại trong danh mục chi nhánh.`);
       return;
     }
 
-    const sqmPerBox = Number(formSqmPerBox);
-    const piecesPerBox = Number(formPiecesPerBox);
+    const sqmPerBox = formCategory === 'sanitary_ware' ? 1 : Number(formSqmPerBox);
+    const piecesPerBox = formCategory === 'sanitary_ware' ? 1 : Number(formPiecesPerBox);
     const weightKgPerBox = Number(formWeightKgPerBox);
     const retailPrice = Number(formRetailPrice);
     const contractorPrice = Number(formContractorPrice);
 
-    if (!Number.isFinite(sqmPerBox) || sqmPerBox <= 0) {
+    if (formCategory === 'architectural_tile' && (!Number.isFinite(sqmPerBox) || sqmPerBox <= 0)) {
       setProductFormError('Số m²/thùng phải lớn hơn 0.');
       return;
     }
-    if (!Number.isFinite(piecesPerBox) || piecesPerBox < 1) {
+    if (formCategory === 'architectural_tile' && (!Number.isFinite(piecesPerBox) || piecesPerBox < 1)) {
       setProductFormError('Số viên/thùng phải lớn hơn hoặc bằng 1.');
       return;
     }
     if (!Number.isFinite(weightKgPerBox) || weightKgPerBox <= 0) {
-      setProductFormError('Khối lượng (kg/thùng) phải lớn hơn 0.');
+      setProductFormError('Khối lượng (kg) phải lớn hơn 0.');
       return;
     }
     if (!Number.isFinite(retailPrice) || retailPrice < 0) {
-      setProductFormError('Giá bán lẻ phải là số hợp lệ (>= 0).');
+      setProductFormError('Giá bán người tiêu dùng phải là số hợp lệ (>= 0).');
       return;
     }
     if (!Number.isFinite(contractorPrice) || contractorPrice < 0) {
-      setProductFormError('Giá thợ / công trình phải là số hợp lệ (>= 0).');
+      setProductFormError('Giá bán Cửa hàng phải là số hợp lệ (>= 0).');
       return;
     }
 
@@ -729,7 +767,7 @@ export default function WarehouseWorkspace({
     if (!editingProduct && formInitialQty.trim() !== '') {
       const qVal = Number(formInitialQty);
       if (!Number.isFinite(qVal) || qVal < 0) {
-        setProductFormError('Tồn đầu kỳ (thùng) phải là số hợp lệ (>= 0).');
+        setProductFormError('Tồn đầu kỳ phải là số hợp lệ (>= 0).');
         return;
       }
       parsedInitialQty = Math.round(qVal);
@@ -743,6 +781,9 @@ export default function WarehouseWorkspace({
         productId: editingProduct?.id,
         sku: cleanSku,
         name: cleanName,
+        product_category: formCategory,
+        product_group: formCategory === 'sanitary_ware' ? 'TBVS' : formGroup,
+        unit_label: formUnitLabel.trim() || (formCategory === 'sanitary_ware' ? 'Bộ' : 'Thùng'),
         size_label: cleanSize,
         material: cleanMaterial,
         surface: cleanSurface,
@@ -850,20 +891,22 @@ export default function WarehouseWorkspace({
       {/* Thanh chuyển tác vụ kho & công cụ QR / Import */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-200 pb-3">
         <div role="tablist" aria-label="Phân hệ kho" className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'export_queue'}
-            onClick={() => setSubTab('export_queue')}
-            className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
-              subTab === 'export_queue'
-                ? 'bg-[#334155] text-white'
-                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-            }`}
-          >
-            <PackageCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Xuất kho ({pendingOrders.length})</span>
-          </button>
+          {!readOnlyInventory && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'export_queue'}
+              onClick={() => setSubTab('export_queue')}
+              className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
+                subTab === 'export_queue'
+                  ? 'bg-[#31C3E3] text-slate-950'
+                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <PackageCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Xuất kho ({pendingOrders.length})</span>
+            </button>
+          )}
           <button
             type="button"
             role="tab"
@@ -871,12 +914,12 @@ export default function WarehouseWorkspace({
             onClick={() => setSubTab('stock_lots')}
             className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
               subTab === 'stock_lots'
-                ? 'bg-[#334155] text-white'
+                ? 'bg-[#31C3E3] text-slate-950'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
             }`}
           >
             <Boxes className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Tồn kho & Kiểm kê</span>
+            <span>{readOnlyInventory ? 'Xem Tồn kho theo lô' : 'Tồn kho & Kiểm kê'}</span>
           </button>
           <button
             type="button"
@@ -885,12 +928,12 @@ export default function WarehouseWorkspace({
             onClick={() => setSubTab('import_history')}
             className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
               subTab === 'import_history'
-                ? 'bg-[#334155] text-white'
+                ? 'bg-[#31C3E3] text-slate-950'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
             }`}
           >
             <History className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Nhập kho & Thẻ kho</span>
+            <span>{readOnlyInventory ? 'Thẻ kho (Lịch sử)' : 'Nhập kho & Thẻ kho'}</span>
           </button>
 
           <button
@@ -900,25 +943,25 @@ export default function WarehouseWorkspace({
             onClick={() => setSubTab('catalog')}
             className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
               subTab === 'catalog'
-                ? 'bg-[#334155] text-white'
+                ? 'bg-[#31C3E3] text-slate-950'
                 : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
             }`}
           >
             <Layers className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Danh mục gạch ({products.length})</span>
+            <span>Danh mục hàng ({products.length})</span>
           </button>
         </div>
 
-        {(onOpenQrScanner || onOpenImportModal || (canImportCatalog && onSaveProduct)) && (
+        {!readOnlyInventory && (onOpenQrScanner || onOpenImportModal || (canImportCatalog && onSaveProduct)) && (
           <div className="flex flex-wrap gap-2">
             {canImportCatalog && onSaveProduct && (
               <button
                 type="button"
                 onClick={openCreateProductModal}
-                className="min-h-[44px] px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors duration-150 cursor-pointer"
+                className="min-h-[44px] px-3.5 py-2 rounded-lg bg-[#31C3E3] hover:bg-[#22B2D3] text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors duration-150 cursor-pointer"
               >
                 <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Thêm mã gạch</span>
+                <span>Thêm mã hàng</span>
               </button>
             )}
             {onOpenQrScanner && (
@@ -1264,14 +1307,16 @@ export default function WarehouseWorkspace({
                             <span>In tem QR</span>
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => openAdjustModal(l)}
-                          className="flex-1 min-h-[44px] px-3 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-xs font-semibold text-slate-800 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
-                          <span>Kiểm kê</span>
-                        </button>
+                        {!readOnlyInventory && (
+                          <button
+                            type="button"
+                            onClick={() => openAdjustModal(l)}
+                            className="flex-1 min-h-[44px] px-3 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-xs font-semibold text-slate-800 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                            <span>Kiểm kê</span>
+                          </button>
+                        )}
                       </div>
                     </article>
                   );
@@ -1346,14 +1391,16 @@ export default function WarehouseWorkspace({
                                     <span>In tem QR</span>
                                   </button>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => openAdjustModal(l)}
-                                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-xs font-medium text-slate-800 cursor-pointer"
-                                >
-                                  <ClipboardCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                                  <span>Kiểm kê</span>
-                                </button>
+                                {!readOnlyInventory && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openAdjustModal(l)}
+                                    className="min-h-[44px] inline-flex items-center gap-1.5 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-xs font-medium text-slate-800 cursor-pointer"
+                                  >
+                                    <ClipboardCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                    <span>Kiểm kê</span>
+                                  </button>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -1371,10 +1418,11 @@ export default function WarehouseWorkspace({
       {/* TAB 3: NHẬP KHO & THẺ KHO */}
       {subTab === 'import_history' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <form
-            onSubmit={handleImport}
-            className="lg:col-span-4 bg-white rounded-xl border border-slate-200 p-4 space-y-3 h-fit"
-          >
+          {!readOnlyInventory && (
+            <form
+              onSubmit={handleImport}
+              className="lg:col-span-4 bg-white rounded-xl border border-slate-200 p-4 space-y-3 h-fit"
+            >
             <div className="flex items-center gap-2 font-bold text-sm text-slate-900">
               <ArrowDownToLine className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
               <span>Phiếu Nhập Kho</span>
@@ -1456,9 +1504,14 @@ export default function WarehouseWorkspace({
             >
               {importingStock ? 'Đang ghi nhận nhập kho...' : 'Xác nhận Nhập kho'}
             </button>
-          </form>
+            </form>
+          )}
 
-          <div className="lg:col-span-8 bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div
+            className={`${
+              readOnlyInventory ? 'lg:col-span-12' : 'lg:col-span-8'
+            } bg-white rounded-xl border border-slate-200 overflow-hidden`}
+          >
             <div className="p-3.5 border-b border-slate-200 font-bold text-sm text-slate-900">
               Thẻ Kho: Lịch sử Xuất / Nhập gần đây
             </div>
@@ -1651,6 +1704,45 @@ export default function WarehouseWorkspace({
             <div className="flex flex-wrap items-center gap-2">
               {(
                 [
+                  { id: 'all', label: 'Tất cả dạng' },
+                  { id: 'architectural_tile', label: 'Gạch kiến trúc' },
+                  { id: 'sanitary_ware', label: 'Thiết bị vệ sinh' },
+                ] as const
+              ).map((catOpt) => (
+                <button
+                  key={catOpt.id}
+                  type="button"
+                  onClick={() => setCatalogCategoryFilter(catOpt.id)}
+                  className={`min-h-[44px] px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                    catalogCategoryFilter === catOpt.id
+                      ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {catOpt.label}
+                </button>
+              ))}
+
+              {catalogCategoryFilter !== 'sanitary_ware' && (
+                <select
+                  aria-label="Lọc theo nhóm gạch"
+                  value={catalogGroupFilter}
+                  onChange={(e) =>
+                    setCatalogGroupFilter(e.target.value as 'all' | ArchitecturalTileGroup)
+                  }
+                  className="min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 cursor-pointer"
+                >
+                  <option value="all">Tất cả nhóm (I-V)</option>
+                  {ARCHITECTURAL_GROUPS.map((g) => (
+                    <option key={g} value={g}>
+                      Nhóm {g}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {(
+                [
                   { id: 'all', label: `Tất cả (${products.length})` },
                   { id: 'active', label: `Đang bán (${activeProductsCount})` },
                   { id: 'archived', label: `Ngừng bán (${archivedProductsCount})` },
@@ -1662,7 +1754,7 @@ export default function WarehouseWorkspace({
                   onClick={() => setCatalogStatusFilter(opt.id)}
                   className={`min-h-[44px] px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
                     catalogStatusFilter === opt.id
-                      ? 'bg-[#334155] border-[#334155] text-white'
+                      ? 'bg-slate-900 border-slate-900 text-white'
                       : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                   }`}
                 >
@@ -1674,10 +1766,10 @@ export default function WarehouseWorkspace({
                 <button
                   type="button"
                   onClick={openCreateProductModal}
-                  className="min-h-[44px] px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[44px] px-3.5 rounded-lg bg-[#31C3E3] hover:bg-[#22B2D3] text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span>Thêm mã gạch</span>
+                  <span>Thêm mã hàng</span>
                 </button>
               )}
             </div>
@@ -1723,6 +1815,11 @@ export default function WarehouseWorkspace({
                             <span className="font-mono font-bold text-sm text-slate-900">
                               {prod.sku}
                             </span>
+                            <span className="px-2 py-0.5 rounded border border-[#99E2F3] bg-[#ECFBFE] text-xs font-semibold text-[#0C4A6E]">
+                              {prod.product_category === 'sanitary_ware'
+                                ? PRODUCT_CATEGORY_LABELS.sanitary_ware
+                                : `Gạch Nhóm ${prod.product_group || 'I'}`}
+                            </span>
                             <span
                               className={`px-2 py-0.5 rounded border text-xs font-medium ${
                                 isActive
@@ -1741,7 +1838,7 @@ export default function WarehouseWorkspace({
                         <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
                           <div className="text-slate-500">Quy cách</div>
                           <div className="font-semibold text-slate-900 mt-0.5">
-                            <span className="font-mono tabular-nums">{prod.size_label}</span> cm
+                            <span className="font-mono tabular-nums">{prod.size_label}</span>
                           </div>
                           <div className="text-slate-600 mt-0.5">
                             {prod.material} | {prod.surface}
@@ -1750,10 +1847,12 @@ export default function WarehouseWorkspace({
                         <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
                           <div className="text-slate-500">Đóng gói & Tồn kho</div>
                           <div className="font-semibold text-slate-900 mt-0.5 font-mono tabular-nums">
-                            {prod.sqm_per_box} m² ({prod.pieces_per_box}v | {prod.weight_kg_per_box} kg)
+                            {prod.product_category === 'sanitary_ware'
+                              ? `ĐVT: ${prod.unit_label || 'Bộ'} | ${prod.weight_kg_per_box} kg`
+                              : `${prod.sqm_per_box} m²/${prod.unit_label || 'thùng'} (${prod.pieces_per_box}v | ${prod.weight_kg_per_box} kg)`}
                           </div>
                           <div className="text-slate-600 mt-0.5 font-mono tabular-nums">
-                            Tồn: {stock.onHand} thùng ({stock.lotCount} lô)
+                            Tồn: {stock.onHand} {prod.unit_label || 'thùng'} ({stock.lotCount} lô)
                           </div>
                         </div>
                       </div>
@@ -1857,7 +1956,14 @@ export default function WarehouseWorkspace({
                             className={isActive ? 'hover:bg-slate-50' : 'bg-slate-50/70'}
                           >
                             <td className="py-3 px-4">
-                              <div className="font-mono font-bold text-slate-900">{prod.sku}</div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono font-bold text-slate-900">{prod.sku}</span>
+                                <span className="px-2 py-0.5 rounded border border-[#99E2F3] bg-[#ECFBFE] text-[11px] font-semibold text-[#0C4A6E]">
+                                  {prod.product_category === 'sanitary_ware'
+                                    ? PRODUCT_CATEGORY_LABELS.sanitary_ware
+                                    : `Gạch Nhóm ${prod.product_group || 'I'}`}
+                                </span>
+                              </div>
                               <div className="text-xs font-medium text-slate-700 mt-0.5">
                                 {prod.name}
                               </div>
@@ -1867,19 +1973,20 @@ export default function WarehouseWorkspace({
                                 <span className="font-mono tabular-nums font-semibold">
                                   {prod.size_label}
                                 </span>{' '}
-                                cm | {prod.material} ({prod.surface})
+                                | {prod.material} ({prod.surface})
                               </div>
                               <div className="text-slate-500 mt-0.5 font-mono tabular-nums">
-                                {prod.sqm_per_box} m²/thùng | {prod.pieces_per_box} viên |{' '}
-                                {prod.weight_kg_per_box} kg
+                                {prod.product_category === 'sanitary_ware'
+                                  ? `ĐVT: ${prod.unit_label || 'Bộ'} | ${prod.weight_kg_per_box} kg`
+                                  : `${prod.sqm_per_box} m²/${prod.unit_label || 'thùng'} | ${prod.pieces_per_box} viên | ${prod.weight_kg_per_box} kg`}
                               </div>
                             </td>
                             <td className="py-3 px-4 text-right text-xs">
                               <div className="font-mono tabular-nums font-bold text-slate-900">
-                                {formatVND(prod.retail_price)}
+                                NTD: {formatVND(prod.retail_price)}
                               </div>
-                              <div className="font-mono tabular-nums text-blue-700 mt-0.5">
-                                Thợ: {formatVND(prod.contractor_price)}
+                              <div className="font-mono tabular-nums text-[#0E7490] mt-0.5">
+                                Cửa hàng: {formatVND(prod.contractor_price)}
                               </div>
                             </td>
                             {canImportCatalog && (
@@ -2003,8 +2110,74 @@ export default function WarehouseWorkspace({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
+                <label htmlFor="prod-category" className="block font-medium text-slate-700">
+                  Dạng hàng hóa
+                </label>
+                <select
+                  id="prod-category"
+                  value={formCategory}
+                  onChange={(e) => {
+                    const nextCat = e.target.value as ProductCategory;
+                    setFormCategory(nextCat);
+                    if (nextCat === 'sanitary_ware') {
+                      setFormGroup('TBVS');
+                      setFormUnitLabel((prev) => (prev === 'Thùng' ? 'Bộ' : prev));
+                      setFormMaterial((prev) => (prev === 'Porcelain' ? 'Sứ vệ sinh' : prev));
+                      setFormSurface((prev) => (prev === 'Men bóng' ? 'Men nano' : prev));
+                      setFormSizeLabel((prev) => (prev === '60x60' ? 'Tiêu chuẩn' : prev));
+                    } else {
+                      setFormGroup((prev) => (prev === 'TBVS' ? 'I' : prev));
+                      setFormUnitLabel((prev) => (prev === 'Bộ' ? 'Thùng' : prev));
+                      setFormMaterial((prev) => (prev === 'Sứ vệ sinh' ? 'Porcelain' : prev));
+                      setFormSurface((prev) => (prev === 'Men nano' ? 'Men bóng' : prev));
+                      setFormSizeLabel((prev) => (prev === 'Tiêu chuẩn' ? '60x60' : prev));
+                    }
+                  }}
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm bg-white cursor-pointer"
+                >
+                  <option value="architectural_tile">Gạch kiến trúc (Nhóm I - V)</option>
+                  <option value="sanitary_ware">Thiết bị vệ sinh (TBVS)</option>
+                </select>
+              </div>
+
+              {formCategory === 'architectural_tile' ? (
+                <div>
+                  <label htmlFor="prod-group" className="block font-medium text-slate-700">
+                    Nhóm hàng gạch kiến trúc
+                  </label>
+                  <select
+                    id="prod-group"
+                    value={formGroup === 'TBVS' ? 'I' : formGroup}
+                    onChange={(e) => setFormGroup(e.target.value as ProductGroupCode)}
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm bg-white cursor-pointer"
+                  >
+                    {ARCHITECTURAL_GROUPS.map((g) => (
+                      <option key={g} value={g}>
+                        Nhóm {g}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label htmlFor="prod-unit" className="block font-medium text-slate-700">
+                    Đơn vị tính (TBVS)
+                  </label>
+                  <input
+                    id="prod-unit"
+                    type="text"
+                    required
+                    value={formUnitLabel}
+                    onChange={(e) => setFormUnitLabel(e.target.value)}
+                    placeholder="Bộ / Cái / Chậu"
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+              )}
+
+              <div>
                 <label htmlFor="prod-sku" className="block font-medium text-slate-700">
-                  Mã gạch (SKU)
+                  Mã hàng (SKU)
                 </label>
                 <input
                   id="prod-sku"
@@ -2019,7 +2192,7 @@ export default function WarehouseWorkspace({
 
               <div>
                 <label htmlFor="prod-size" className="block font-medium text-slate-700">
-                  Kích thước (cm)
+                  {formCategory === 'sanitary_ware' ? 'Quy cách / Kích thước' : 'Kích thước (cm)'}
                 </label>
                 <input
                   id="prod-size"
@@ -2027,14 +2200,14 @@ export default function WarehouseWorkspace({
                   required
                   value={formSizeLabel}
                   onChange={(e) => setFormSizeLabel(e.target.value)}
-                  placeholder="Ví dụ: 60x60, 80x80"
+                  placeholder={formCategory === 'sanitary_ware' ? 'Ví dụ: 700x410x780' : 'Ví dụ: 60x60, 80x80'}
                   className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono"
                 />
               </div>
 
               <div className="sm:col-span-2">
                 <label htmlFor="prod-name" className="block font-medium text-slate-700">
-                  Tên sản phẩm gạch
+                  Tên sản phẩm
                 </label>
                 <input
                   id="prod-name"
@@ -2042,7 +2215,11 @@ export default function WarehouseWorkspace({
                   required
                   value={formName}
                   onChange={(e) => setFormName(e.target.value)}
-                  placeholder="Ví dụ: Gạch Porcelain Vân Đá Carrara Trắng"
+                  placeholder={
+                    formCategory === 'sanitary_ware'
+                      ? 'Ví dụ: Bồn cầu 1 khối men nano'
+                      : 'Ví dụ: Gạch Porcelain Vân Đá Carrara Trắng'
+                  }
                   className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
                 />
               </div>
@@ -2057,7 +2234,7 @@ export default function WarehouseWorkspace({
                   required
                   value={formMaterial}
                   onChange={(e) => setFormMaterial(e.target.value)}
-                  placeholder="Porcelain / Granite / Ceramic"
+                  placeholder={formCategory === 'sanitary_ware' ? 'Sứ vệ sinh / Inox 304' : 'Porcelain / Granite / Ceramic'}
                   className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
                 />
               </div>
@@ -2072,46 +2249,50 @@ export default function WarehouseWorkspace({
                   required
                   value={formSurface}
                   onChange={(e) => setFormSurface(e.target.value)}
-                  placeholder="Men bóng / Men mờ / Nhám"
+                  placeholder={formCategory === 'sanitary_ware' ? 'Men nano / Mạ crom' : 'Men bóng / Men mờ / Nhám'}
                   className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
                 />
               </div>
 
-              <div>
-                <label htmlFor="prod-sqm" className="block font-medium text-slate-700">
-                  Diện tích mỗi thùng (m²)
-                </label>
-                <input
-                  id="prod-sqm"
-                  type="number"
-                  step="any"
-                  min="0.01"
-                  required
-                  value={formSqmPerBox}
-                  onChange={(e) => setFormSqmPerBox(e.target.value)}
-                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
-                />
-              </div>
+              {formCategory === 'architectural_tile' && (
+                <>
+                  <div>
+                    <label htmlFor="prod-sqm" className="block font-medium text-slate-700">
+                      Diện tích mỗi thùng (m²)
+                    </label>
+                    <input
+                      id="prod-sqm"
+                      type="number"
+                      step="any"
+                      min="0.01"
+                      required
+                      value={formSqmPerBox}
+                      onChange={(e) => setFormSqmPerBox(e.target.value)}
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                    />
+                  </div>
 
-              <div>
-                <label htmlFor="prod-pieces" className="block font-medium text-slate-700">
-                  Số viên mỗi thùng
-                </label>
-                <input
-                  id="prod-pieces"
-                  type="number"
-                  step={1}
-                  min={1}
-                  required
-                  value={formPiecesPerBox}
-                  onChange={(e) => setFormPiecesPerBox(e.target.value)}
-                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
-                />
-              </div>
+                  <div>
+                    <label htmlFor="prod-pieces" className="block font-medium text-slate-700">
+                      Số viên mỗi thùng
+                    </label>
+                    <input
+                      id="prod-pieces"
+                      type="number"
+                      step={1}
+                      min={1}
+                      required
+                      value={formPiecesPerBox}
+                      onChange={(e) => setFormPiecesPerBox(e.target.value)}
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                    />
+                  </div>
+                </>
+              )}
 
               <div>
                 <label htmlFor="prod-weight" className="block font-medium text-slate-700">
-                  Khối lượng (kg/thùng)
+                  Khối lượng (kg/{formCategory === 'sanitary_ware' ? formUnitLabel || 'bộ' : 'thùng'})
                 </label>
                 <input
                   id="prod-weight"
@@ -2127,7 +2308,7 @@ export default function WarehouseWorkspace({
 
               <div>
                 <label htmlFor="prod-retail" className="block font-medium text-slate-700">
-                  Giá bán lẻ (đ/m²)
+                  Giá Người tiêu dùng (VNĐ)
                 </label>
                 <input
                   id="prod-retail"
@@ -2144,7 +2325,7 @@ export default function WarehouseWorkspace({
 
               <div>
                 <label htmlFor="prod-contractor" className="block font-medium text-slate-700">
-                  Giá thợ / công trình (đ/m²)
+                  Giá Cửa hàng (VNĐ)
                 </label>
                 <input
                   id="prod-contractor"
@@ -2162,7 +2343,7 @@ export default function WarehouseWorkspace({
               {canImportCatalog && (
                 <div>
                   <label htmlFor="prod-cost" className="block font-medium text-slate-700">
-                    Giá vốn nhập kho (đ/m²)
+                    Giá vốn nhập kho (VNĐ)
                   </label>
                   <input
                     id="prod-cost"

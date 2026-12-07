@@ -5,6 +5,9 @@ import QRCode from 'qrcode';
 import { toPng } from 'html-to-image';
 import {
   Branch,
+  Customer,
+  INVOICE_TYPE_LABELS,
+  InvoiceType,
   ORDER_STATUS_LABELS,
   Order,
   TileLot,
@@ -13,9 +16,11 @@ import {
 import {
   AlertCircle,
   Download,
+  FileText,
   Image as ImageIcon,
   Layers,
   Printer,
+  Store,
   X,
 } from 'lucide-react';
 
@@ -24,6 +29,7 @@ interface OrderPrintSheetProps {
   branch: Branch | null;
   products: TileProduct[];
   lots: TileLot[];
+  customers?: Customer[];
   onClose: () => void;
 }
 
@@ -60,12 +66,17 @@ export default function OrderPrintSheet({
   branch,
   products,
   lots,
+  customers = [],
   onClose,
 }: OrderPrintSheetProps) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const [qrState, setQrState] = useState<{ code: string; url: string } | null>(null);
   const [exportingPng, setExportingPng] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [overrideInvoiceState, setOverrideInvoiceState] = useState<{
+    orderId: string;
+    invoiceType: InvoiceType;
+  } | null>(null);
 
   useEffect(() => {
     if (!order) return;
@@ -109,21 +120,31 @@ export default function OrderPrintSheet({
 
   const productsById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
   const lotsById = useMemo(() => new Map(lots.map((l) => [l.id, l])), [lots]);
+  const customersById = useMemo(() => new Map(customers.map((c) => [c.id, c])), [customers]);
 
   if (!order) return null;
 
+  const activeInvoiceType: InvoiceType =
+    overrideInvoiceState && overrideInvoiceState.orderId === order.id
+      ? overrideInvoiceState.invoiceType
+      : order.invoice_type === 'consumer'
+        ? 'consumer'
+        : 'store';
+  const linkedCustomer = order.customer_id ? customersById.get(order.customer_id) : undefined;
   const qrUrl = qrState?.code === order.order_code ? qrState.url : '';
   const remainingAmount = Math.max(0, (order.total_amount || 0) - (order.paid_amount || 0));
 
   const enrichedItems = order.items.map((item) => {
     const product = productsById.get(item.product_id);
     const lot = lotsById.get(item.lot_id);
-    const sqm = product ? item.qty_boxes * product.sqm_per_box : 0;
+    const isSanitary = product?.product_category === 'sanitary_ware';
+    const sqm = product && !isSanitary ? item.qty_boxes * product.sqm_per_box : 0;
     const weightKg = product ? item.qty_boxes * product.weight_kg_per_box : 0;
     return {
       item,
       product,
       lot,
+      isSanitary,
       sqm,
       weightKg,
     };
@@ -221,24 +242,57 @@ export default function OrderPrintSheet({
         onClick={(e) => e.stopPropagation()}
         className="print-modal-container bg-white w-full sm:max-w-3xl rounded-t-xl sm:rounded-xl border border-slate-200 max-h-[94vh] flex flex-col overflow-hidden"
       >
-        <div className="no-print px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+        <div className="no-print px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <h3 id="order-print-modal-title" className="text-base font-bold text-slate-900 truncate">
-              Phiếu Giao Hàng & Báo Giá Zalo: {order.order_code}
+              {INVOICE_TYPE_LABELS[activeInvoiceType]}: {order.order_code}
             </h3>
             <p className="text-xs text-slate-500 truncate mt-0.5">
-              Xem trước khổ A5 / xuất ảnh PNG sắc nét gửi Zalo cho khách hoặc tài xế
+              Chuyển đổi giữa Hóa đơn Cửa hàng và Hóa đơn Người tiêu dùng để in A5 hoặc xuất PNG gửi Zalo
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={exportingPng}
-            aria-label="Đóng xem trước phiếu in"
-            className="min-h-[44px] min-w-[44px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 flex items-center justify-center cursor-pointer disabled:opacity-50"
-          >
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
+          <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50">
+              <button
+                type="button"
+                onClick={() =>
+                  setOverrideInvoiceState({ orderId: order.id, invoiceType: 'store' })
+                }
+                className={`min-h-[38px] px-2.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                  activeInvoiceType === 'store'
+                    ? 'bg-[#31C3E3] text-slate-950'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Store className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Cửa hàng</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setOverrideInvoiceState({ orderId: order.id, invoiceType: 'consumer' })
+                }
+                className={`min-h-[38px] px-2.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                  activeInvoiceType === 'consumer'
+                    ? 'bg-[#31C3E3] text-slate-950'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Người tiêu dùng</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={exportingPng}
+              aria-label="Đóng xem trước phiếu in"
+              className="min-h-[44px] min-w-[44px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 flex items-center justify-center cursor-pointer disabled:opacity-50"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         <div className="p-4 sm:p-5 overflow-y-auto flex-1 bg-slate-100">
@@ -264,7 +318,7 @@ export default function OrderPrintSheet({
             >
               <div className="space-y-1.5 min-w-0">
                 <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#31C3E3] text-slate-950 flex items-center justify-center shrink-0">
                     <Layers className="w-4 h-4" aria-hidden="true" />
                   </div>
                   <div>
@@ -290,7 +344,11 @@ export default function OrderPrintSheet({
 
               <div className="flex items-center gap-3 sm:text-right shrink-0">
                 <div className="space-y-0.5">
-                  <div className="text-xs font-semibold text-slate-500">Phiếu giao hàng / Báo giá</div>
+                  <div className="text-xs font-bold text-[#0E7490]">
+                    {activeInvoiceType === 'store'
+                      ? 'HÓA ĐƠN DÀNH CHO CỬA HÀNG'
+                      : 'HÓA ĐƠN DÀNH CHO NGƯỜI TIÊU DÙNG'}
+                  </div>
                   <div className="text-base font-bold font-mono tabular-nums text-slate-900">
                     {order.order_code}
                   </div>
@@ -321,9 +379,23 @@ export default function OrderPrintSheet({
             >
               <div className="space-y-1">
                 <div>
-                  <span className="text-slate-500">Khách hàng: </span>
+                  <span className="text-slate-500">
+                    {activeInvoiceType === 'store' ? 'Cửa hàng nhận hàng: ' : 'Khách hàng: '}
+                  </span>
                   <strong className="text-slate-900">{order.customer_name}</strong>
                 </div>
+                {activeInvoiceType === 'store' && linkedCustomer?.tax_code && (
+                  <div className="font-mono tabular-nums">
+                    <span className="font-sans text-slate-500">Mã số thuế: </span>
+                    <strong className="text-slate-900">{linkedCustomer.tax_code}</strong>
+                  </div>
+                )}
+                {activeInvoiceType === 'store' && linkedCustomer?.contact_name && (
+                  <div>
+                    <span className="text-slate-500">Người liên hệ: </span>
+                    <span className="font-medium text-slate-900">{linkedCustomer.contact_name}</span>
+                  </div>
+                )}
                 <div className="font-mono tabular-nums">
                   <span className="font-sans text-slate-500">Điện thoại: </span>
                   <strong className="text-slate-900">{order.customer_phone || 'Chưa cập nhật'}</strong>
@@ -364,9 +436,9 @@ export default function OrderPrintSheet({
               >
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
                   <tr>
-                    <th className="px-3 py-2.5">Mã SKU & Tên gạch</th>
+                    <th className="px-3 py-2.5">Mã SKU & Tên sản phẩm</th>
                     <th className="px-3 py-2.5">Lô màu</th>
-                    <th className="px-3 py-2.5 text-right">Thùng</th>
+                    <th className="px-3 py-2.5 text-right">Số lượng</th>
                     <th className="px-3 py-2.5 text-right">Diện tích</th>
                     <th className="px-3 py-2.5 text-right">Khối lượng</th>
                     <th className="px-3 py-2.5 text-right">Đơn giá</th>
@@ -374,17 +446,21 @@ export default function OrderPrintSheet({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {enrichedItems.map(({ item, product, lot, sqm, weightKg }) => {
+                  {enrichedItems.map(({ item, product, lot, isSanitary, sqm, weightKg }) => {
                     const typeBadge = getItemTypeBadge(item.item_type);
+                    const groupBadge =
+                      product?.product_category === 'sanitary_ware'
+                        ? 'TBVS'
+                        : `Nhóm ${product?.product_group || 'I'}`;
                     return (
                       <tr key={item.id}>
                         <td className="px-3 py-2.5">
                           <div className="font-mono font-semibold text-slate-900">
-                            {product?.sku || 'SKU'}
+                            {product?.sku || 'SKU'} [{groupBadge}]
                             {typeBadge ? ` (${typeBadge})` : ''}
                           </div>
                           <div className="text-slate-600">
-                            {product?.name || 'Sản phẩm gạch ốp lát'}
+                            {product?.name || 'Sản phẩm'}
                           </div>
                         </td>
                         <td className="px-3 py-2.5 font-mono text-slate-800">
@@ -396,10 +472,10 @@ export default function OrderPrintSheet({
                           )}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono tabular-nums font-semibold">
-                          {item.qty_boxes}
+                          {item.qty_boxes} {product?.unit_label || 'Thùng'}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono tabular-nums">
-                          {sqm.toFixed(2)} m²
+                          {isSanitary ? '-' : `${sqm.toFixed(2)} m²`}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono tabular-nums">
                           {weightKg.toFixed(1)} kg
@@ -469,7 +545,9 @@ export default function OrderPrintSheet({
               className="border-t border-slate-200 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-500"
             >
               <span>
-                Quý khách vui lòng kiểm tra đúng mã gạch, lô màu (Shade/Cal) và tình trạng nguyên đai kiện khi nhận hàng.
+                {activeInvoiceType === 'store'
+                  ? 'Hóa đơn Cửa hàng / Đại lý: Vui lòng đối chiếu đúng mã hàng, nhóm hàng, lô màu (Shade/Cal) và chứng từ khi bàn giao.'
+                  : 'Hóa đơn Người tiêu dùng: Quý khách kiểm tra đúng mã gạch, lô màu (Shade/Cal) và tình trạng nguyên đai kiện khi nhận hàng.'}
               </span>
               <span className="font-mono shrink-0">{order.order_code}</span>
             </div>
@@ -498,7 +576,7 @@ export default function OrderPrintSheet({
             type="button"
             onClick={handleDownloadPng}
             disabled={exportingPng}
-            className="min-h-[44px] px-5 rounded-lg bg-[#059669] hover:bg-emerald-700 disabled:bg-slate-300 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+            className="min-h-[44px] px-5 rounded-lg bg-[#31C3E3] hover:bg-[#22B2D3] disabled:bg-slate-300 text-slate-950 font-semibold text-sm inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
           >
             {exportingPng ? (
               <ImageIcon className="w-4 h-4 shrink-0" aria-hidden="true" />

@@ -12,14 +12,23 @@ import type {
   Customer,
   CustomerType,
   DeliveryPodInput,
+  ExpenseRequest,
+  ExpenseRequestStatus,
   InventoryTransaction,
   InventoryTxType,
+  InvoiceType,
+  MonthlySalesTarget,
   Order,
   OrderItem,
   OrderStatus,
   PaymentMethod,
+  ProductCategory,
+  ProductGroupCode,
   ReturnRecord,
   StaffInvitation,
+  TaxRecord,
+  TaxStatus,
+  TaxType,
   TileLot,
   TileProduct,
   UserProfile,
@@ -40,6 +49,9 @@ export interface BranchSnapshot {
   returns: ReturnRecord[];
   cashflow: CashflowTransaction[];
   auditLogs: AuditLog[];
+  monthlySalesTargets: MonthlySalesTarget[];
+  taxRecords: TaxRecord[];
+  expenseRequests: ExpenseRequest[];
 }
 
 export interface CreateOrderItemInput {
@@ -59,6 +71,7 @@ export interface CreateOrderRpcInput {
   deliveryAddress?: string | null;
   source?: 'manual' | 'zalo_ai';
   zaloRawMessage?: string | null;
+  invoiceType?: InvoiceType;
   depositAmount?: number;
   depositPaymentMethod?: PaymentMethod;
   notes?: string | null;
@@ -122,6 +135,9 @@ export interface StaffProfilePatch {
 export interface BulkProductUpsertInput {
   sku: string;
   name?: string;
+  product_category?: ProductCategory;
+  product_group?: ProductGroupCode;
+  unit_label?: string;
   size_label?: string;
   material?: string;
   surface?: string;
@@ -140,9 +156,12 @@ export interface BulkCustomerUpsertInput {
   name: string;
   phone: string;
   address?: string | null;
+  tax_code?: string | null;
+  contact_name?: string | null;
   customer_type?: CustomerType;
   assigned_sales_id?: string | null;
   external_ref_id?: string | null;
+  is_active?: boolean;
 }
 
 export interface BulkImportTileLotRowInput {
@@ -220,6 +239,7 @@ interface RawOrderRow {
   driver_id?: string | null;
   status: OrderStatus;
   source?: string | null;
+  invoice_type?: string | null;
   zalo_raw_message?: string | null;
   total_amount?: number | string | null;
   deposit_amount?: number | string | null;
@@ -375,10 +395,32 @@ function mapBranchRow(row: Record<string, unknown>): Branch {
 }
 
 function mapProductRow(row: Record<string, unknown>, costPrice?: number): TileProduct {
+  const category: ProductCategory =
+    row.product_category === 'sanitary_ware' ? 'sanitary_ware' : 'architectural_tile';
+  const rawGroup = String(row.product_group || (category === 'sanitary_ware' ? 'TBVS' : 'I'));
+  const group: ProductGroupCode =
+    rawGroup === 'I' ||
+    rawGroup === 'II' ||
+    rawGroup === 'III' ||
+    rawGroup === 'IV' ||
+    rawGroup === 'V' ||
+    rawGroup === 'TBVS'
+      ? rawGroup
+      : category === 'sanitary_ware'
+        ? 'TBVS'
+        : 'I';
+
   return {
     id: String(row.id),
     sku: String(row.sku ?? ''),
     name: String(row.name ?? ''),
+    product_category: category,
+    product_group: group,
+    unit_label: row.unit_label
+      ? String(row.unit_label)
+      : category === 'sanitary_ware'
+        ? 'Bộ'
+        : 'Thùng',
     size_label: String(row.size_label ?? ''),
     material: String(row.material ?? 'Porcelain'),
     surface: String(row.surface ?? ''),
@@ -392,6 +434,77 @@ function mapProductRow(row: Record<string, unknown>, costPrice?: number): TilePr
     external_ref_id: row.external_ref_id ? String(row.external_ref_id) : undefined,
     is_active: row.is_active !== undefined && row.is_active !== null ? Boolean(row.is_active) : true,
     created_at: row.created_at ? String(row.created_at) : undefined,
+  };
+}
+
+function mapMonthlySalesTargetRow(row: Record<string, unknown>): MonthlySalesTarget {
+  return {
+    id: String(row.id),
+    branch_id: String(row.branch_id),
+    target_month: String(row.target_month ?? ''),
+    sales_id: row.sales_id ? String(row.sales_id) : undefined,
+    target_amount: Number(row.target_amount ?? 0),
+    updated_by: row.updated_by ? String(row.updated_by) : undefined,
+    created_at: row.created_at ? String(row.created_at) : undefined,
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+function mapTaxRecordRow(row: Record<string, unknown>): TaxRecord {
+  const rawType = String(row.tax_type ?? 'vat_out');
+  const tax_type: TaxType =
+    rawType === 'vat_in' || rawType === 'cit' || rawType === 'license' || rawType === 'other'
+      ? rawType
+      : 'vat_out';
+  const rawStatus = String(row.status ?? 'declared');
+  const status: TaxStatus =
+    rawStatus === 'draft' || rawStatus === 'paid' ? rawStatus : 'declared';
+
+  return {
+    id: String(row.id),
+    branch_id: String(row.branch_id),
+    period_key: String(row.period_key ?? ''),
+    tax_type,
+    tax_rate: Number(row.tax_rate ?? 0),
+    taxable_amount: Number(row.taxable_amount ?? 0),
+    tax_amount: Number(row.tax_amount ?? 0),
+    status,
+    reference_code: row.reference_code ? String(row.reference_code) : undefined,
+    note: row.note ? String(row.note) : undefined,
+    due_date: row.due_date ? String(row.due_date) : undefined,
+    paid_at: row.paid_at ? String(row.paid_at) : undefined,
+    created_by: row.created_by ? String(row.created_by) : undefined,
+    created_at: row.created_at ? String(row.created_at) : undefined,
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+function mapExpenseRequestRow(
+  row: Record<string, unknown>,
+  staffMap: Map<string, UserProfile>
+): ExpenseRequest {
+  const rawStatus = String(row.status ?? 'pending');
+  const status: ExpenseRequestStatus =
+    rawStatus === 'approved' || rawStatus === 'rejected' ? rawStatus : 'pending';
+  const requestedBy = row.requested_by ? String(row.requested_by) : undefined;
+  const reviewedBy = row.reviewed_by ? String(row.reviewed_by) : undefined;
+
+  return {
+    id: String(row.id),
+    branch_id: String(row.branch_id),
+    expense_type: (row.expense_type as BranchExpenseType) || 'other',
+    amount: Number(row.amount ?? 0),
+    payment_method: row.payment_method === 'bank_transfer' ? 'bank_transfer' : 'cash',
+    expense_date: String(row.expense_date ?? ''),
+    description: String(row.description ?? ''),
+    status,
+    requested_by: requestedBy,
+    requested_by_name: requestedBy ? staffMap.get(requestedBy)?.full_name || 'Nhân sự chi nhánh' : undefined,
+    reviewed_by: reviewedBy,
+    reviewed_by_name: reviewedBy ? staffMap.get(reviewedBy)?.full_name || 'Kế toán' : undefined,
+    review_note: row.review_note ? String(row.review_note) : undefined,
+    reviewed_at: row.reviewed_at ? String(row.reviewed_at) : undefined,
+    created_at: String(row.created_at ?? new Date().toISOString()),
   };
 }
 
@@ -415,10 +528,13 @@ function mapCustomerRow(row: Record<string, unknown>): Customer {
     name: String(row.name ?? ''),
     phone: String(row.phone ?? ''),
     address: row.address ? String(row.address) : undefined,
-    customer_type: (row.customer_type as CustomerType) || 'homeowner',
+    tax_code: row.tax_code ? String(row.tax_code) : undefined,
+    contact_name: row.contact_name ? String(row.contact_name) : undefined,
+    customer_type: (row.customer_type as CustomerType) || 'contractor',
     assigned_sales_id: row.assigned_sales_id ? String(row.assigned_sales_id) : undefined,
     debt_balance: Number(row.debt_balance ?? 0),
     external_ref_id: row.external_ref_id ? String(row.external_ref_id) : undefined,
+    is_active: row.is_active !== undefined && row.is_active !== null ? Boolean(row.is_active) : true,
     created_at: String(row.created_at ?? new Date().toISOString()),
   };
 }
@@ -485,6 +601,7 @@ function mapOrderRow(row: RawOrderRow, staffMap: Map<string, UserProfile>): Orde
     driver_name: driverName,
     status: row.status,
     source: row.source === 'zalo_ai' ? 'zalo_ai' : 'manual',
+    invoice_type: row.invoice_type === 'consumer' ? 'consumer' : 'store',
     zalo_raw_message: row.zalo_raw_message ? String(row.zalo_raw_message) : undefined,
     total_amount: Number(row.total_amount ?? 0),
     deposit_amount: Number(row.deposit_amount ?? 0),
@@ -622,13 +739,18 @@ export async function fetchBranchSnapshot(
       returns: [],
       cashflow: [],
       auditLogs: [],
+      monthlySalesTargets: [],
+      taxRecords: [],
+      expenseRequests: [],
     };
   }
 
   const supabase = createClient();
   const isManager = role === 'branch_manager';
-  const canReadCustomersAndReturns = isManager || role === 'sales';
-  const canReadWarehouseLogs = isManager || role === 'sales' || role === 'warehouse';
+  const isAccountant = role === 'accountant';
+  const canViewBranchAccounting = isManager || isAccountant;
+  const canReadCustomersAndReturns = canViewBranchAccounting || role === 'sales';
+  const canReadWarehouseLogs = canViewBranchAccounting || role === 'sales' || role === 'warehouse';
 
   const staffQuery = isManager
     ? supabase
@@ -653,6 +775,9 @@ export async function fetchBranchSnapshot(
     returnsRes,
     cashflowRes,
     auditRes,
+    targetsRes,
+    taxRes,
+    expenseReqRes,
   ] = await Promise.all([
     supabase.from('branches').select('*').eq('id', branchId).maybeSingle(),
     staffQuery,
@@ -691,7 +816,7 @@ export async function fetchBranchSnapshot(
           .eq('branch_id', branchId)
           .order('created_at', { ascending: false })
       : Promise.resolve({ data: [], error: null }),
-    isManager
+    canViewBranchAccounting
       ? supabase
           .from('branch_expenses')
           .select('*')
@@ -706,7 +831,7 @@ export async function fetchBranchSnapshot(
           .eq('branch_id', branchId)
           .order('created_at', { ascending: false })
       : Promise.resolve({ data: [], error: null }),
-    isManager
+    canViewBranchAccounting
       ? supabase
           .from('cashflow_transactions')
           .select('*')
@@ -714,7 +839,7 @@ export async function fetchBranchSnapshot(
           .order('tx_date', { ascending: false })
           .order('created_at', { ascending: false })
       : Promise.resolve({ data: [], error: null }),
-    isManager
+    canViewBranchAccounting
       ? supabase
           .from('audit_logs')
           .select('*')
@@ -722,6 +847,24 @@ export async function fetchBranchSnapshot(
           .order('created_at', { ascending: false })
           .limit(100)
       : Promise.resolve({ data: [], error: null }),
+    supabase
+      .from('monthly_sales_targets')
+      .select('*')
+      .eq('branch_id', branchId)
+      .order('target_month', { ascending: false }),
+    canViewBranchAccounting
+      ? supabase
+          .from('tax_records')
+          .select('*')
+          .eq('branch_id', branchId)
+          .order('period_key', { ascending: false })
+          .order('created_at', { ascending: false })
+      : Promise.resolve({ data: [], error: null }),
+    supabase
+      .from('expense_requests')
+      .select('*')
+      .eq('branch_id', branchId)
+      .order('created_at', { ascending: false }),
   ]);
 
   throwIfError(branchRes.error, 'Không thể tải thông tin chi nhánh');
@@ -742,6 +885,15 @@ export async function fetchBranchSnapshot(
   throwIfError(returnsRes.error, 'Không thể tải lịch sử hoàn hàng');
   throwIfError(cashflowRes.error, 'Không thể tải sổ dòng tiền');
   throwIfError(auditRes.error, 'Không thể tải nhật ký kiểm toán');
+  if (targetsRes.error && !isMissingDatabaseArtifact(targetsRes.error, ['monthly_sales_targets'])) {
+    throwIfError(targetsRes.error, 'Không thể tải chỉ tiêu doanh số tháng');
+  }
+  if (canViewBranchAccounting && taxRes.error && !isMissingDatabaseArtifact(taxRes.error, ['tax_records'])) {
+    throwIfError(taxRes.error, 'Không thể tải sổ thuế chi nhánh');
+  }
+  if (expenseReqRes.error && !isMissingDatabaseArtifact(expenseReqRes.error, ['expense_requests'])) {
+    throwIfError(expenseReqRes.error, 'Không thể tải đề nghị chi của nhân sự');
+  }
 
   const branch = branchRes.data
     ? mapBranchRow(branchRes.data as Record<string, unknown>)
@@ -878,6 +1030,19 @@ export async function fetchBranchSnapshot(
     };
   });
 
+  const monthlySalesTargets: MonthlySalesTarget[] = !targetsRes.error
+    ? ((targetsRes.data || []) as Record<string, unknown>[]).map(mapMonthlySalesTargetRow)
+    : [];
+  const taxRecords: TaxRecord[] =
+    canViewBranchAccounting && !taxRes.error
+      ? ((taxRes.data || []) as Record<string, unknown>[]).map(mapTaxRecordRow)
+      : [];
+  const expenseRequests: ExpenseRequest[] = !expenseReqRes.error
+    ? ((expenseReqRes.data || []) as Record<string, unknown>[]).map((r) =>
+        mapExpenseRequestRow(r, staffMap)
+      )
+    : [];
+
   return {
     branch,
     staffList,
@@ -892,6 +1057,9 @@ export async function fetchBranchSnapshot(
     returns,
     cashflow,
     auditLogs,
+    monthlySalesTargets,
+    taxRecords,
+    expenseRequests,
   };
 }
 
@@ -904,7 +1072,7 @@ export async function createOrderRpc(input: CreateOrderRpcInput): Promise<Create
   }
 
   const supabase = createClient();
-  const { data, error } = await supabase.rpc('create_branch_order', {
+  const baseRpcParams = {
     p_branch_id: input.branchId,
     p_sales_id: input.salesId,
     p_customer_id: input.customerId ?? null,
@@ -924,7 +1092,18 @@ export async function createOrderRpc(input: CreateOrderRpcInput): Promise<Create
       item_type: item.item_type ?? 'normal',
     })),
     p_actor_id: input.actorId ?? null,
+  };
+
+  let { data, error } = await supabase.rpc('create_branch_order', {
+    ...baseRpcParams,
+    p_invoice_type: input.invoiceType ?? 'store',
   });
+
+  if (error && isMissingDatabaseArtifact(error, ['create_branch_order', 'p_invoice_type'])) {
+    const retry = await supabase.rpc('create_branch_order', baseRpcParams);
+    data = retry.data;
+    error = retry.error;
+  }
 
   throwIfError(error, 'Không thể tạo đơn hàng mới');
   return data as CreateOrderRpcResult;
@@ -1206,6 +1385,9 @@ export async function bulkUpsertProducts(rows: BulkProductUpsertInput[]): Promis
   const insertRows: Array<{
     sku: string;
     name: string;
+    product_category?: ProductCategory;
+    product_group?: ProductGroupCode;
+    unit_label?: string;
     size_label: string;
     material: string;
     surface: string;
@@ -1228,14 +1410,20 @@ export async function bulkUpsertProducts(rows: BulkProductUpsertInput[]): Promis
     if (!existing) {
       const cleanName = row.name?.trim();
       if (!cleanName) {
-        throw new Error(`Sản phẩm mới "${row.sku}" thiếu tên gạch.`);
+        throw new Error(`Sản phẩm mới "${row.sku}" thiếu tên hàng hóa.`);
       }
       const retailPrice = row.retail_price !== undefined ? Number(row.retail_price) : 0;
       const contractorPrice =
         row.contractor_price !== undefined ? Number(row.contractor_price) : retailPrice;
+      const category = row.product_category;
+      const group = row.product_group;
+      const unitLabel = row.unit_label?.trim();
       insertRows.push({
         sku: row.sku,
         name: cleanName,
+        ...(category !== undefined ? { product_category: category } : {}),
+        ...(group !== undefined ? { product_group: group } : {}),
+        ...(unitLabel ? { unit_label: unitLabel } : {}),
         size_label: row.size_label?.trim() || 'Chưa rõ',
         material: row.material?.trim() || 'Porcelain',
         surface: row.surface?.trim() || 'Bóng kiếng',
@@ -1256,6 +1444,15 @@ export async function bulkUpsertProducts(rows: BulkProductUpsertInput[]): Promis
     const patch: Record<string, unknown> = {};
     if (row.name !== undefined && row.name.trim() !== '') {
       patch.name = row.name.trim();
+    }
+    if (row.product_category !== undefined) {
+      patch.product_category = row.product_category;
+    }
+    if (row.product_group !== undefined) {
+      patch.product_group = row.product_group;
+    }
+    if (row.unit_label !== undefined && row.unit_label.trim() !== '') {
+      patch.unit_label = row.unit_label.trim();
     }
     if (row.size_label !== undefined && row.size_label.trim() !== '') {
       patch.size_label = row.size_label.trim();
@@ -1774,6 +1971,9 @@ export interface SaveTileProductInput {
   productId?: string;
   sku: string;
   name: string;
+  product_category?: ProductCategory;
+  product_group?: ProductGroupCode;
+  unit_label?: string;
   size_label: string;
   material: string;
   surface: string;
@@ -1794,16 +1994,29 @@ export async function saveTileProduct(input: SaveTileProductInput): Promise<Tile
   const cleanName = input.name.trim();
   const cleanSize = input.size_label.trim();
   if (!cleanSku || !cleanName || !cleanSize) {
-    throw new Error('Vui lòng nhập đầy đủ Mã SKU, Tên gạch và Kích thước.');
+    throw new Error('Vui lòng nhập đầy đủ Mã SKU, Tên hàng hóa và Kích thước / Quy cách.');
   }
+
+  const category: ProductCategory =
+    input.product_category === 'sanitary_ware' ? 'sanitary_ware' : 'architectural_tile';
+  const group: ProductGroupCode =
+    category === 'sanitary_ware'
+      ? 'TBVS'
+      : input.product_group && input.product_group !== 'TBVS'
+        ? input.product_group
+        : 'I';
+  const unitLabel = input.unit_label?.trim() || (category === 'sanitary_ware' ? 'Bộ' : 'Thùng');
 
   const savedProducts = await bulkUpsertProducts([
     {
       sku: cleanSku,
       name: cleanName,
+      product_category: category,
+      product_group: group,
+      unit_label: unitLabel,
       size_label: cleanSize,
-      material: input.material.trim() || 'Porcelain',
-      surface: input.surface.trim() || 'Bóng kiếng',
+      material: input.material.trim() || (category === 'sanitary_ware' ? 'Sứ vệ sinh' : 'Porcelain'),
+      surface: input.surface.trim() || (category === 'sanitary_ware' ? 'Men nano' : 'Bóng kiếng'),
       sqm_per_box: input.sqm_per_box,
       pieces_per_box: Math.max(1, Math.trunc(input.pieces_per_box)),
       weight_kg_per_box: input.weight_kg_per_box,
@@ -2014,4 +2227,252 @@ export async function deleteStaffInvitation(
   }
 
   throwIfError(error, 'Không thể thu hồi lời mời nhân sự');
+}
+
+export async function upsertMonthlySalesTargetsRpc(input: {
+  branchId: string;
+  actorId: string;
+  targetMonth: string; // 'YYYY-MM'
+  branchTarget: number;
+  salesTargets: Array<{ sales_id: string; target_amount: number }>;
+}): Promise<number> {
+  if (!/^\d{4}-\d{2}$/.test(input.targetMonth)) {
+    throw new Error('Tháng chỉ tiêu không đúng định dạng YYYY-MM.');
+  }
+
+  const supabase = createClient();
+  const { data, error } = await supabase.rpc('upsert_monthly_sales_targets', {
+    p_branch_id: input.branchId,
+    p_actor_id: input.actorId,
+    p_target_month: input.targetMonth,
+    p_branch_target: Math.max(0, Math.round(input.branchTarget)),
+    p_sales_targets: input.salesTargets.map((s) => ({
+      sales_id: s.sales_id,
+      target_amount: Math.max(0, Math.round(s.target_amount)),
+    })),
+  });
+
+  throwIfError(error, 'Không thể lưu chỉ tiêu doanh số tháng');
+  return Number(data ?? 0);
+}
+
+export interface SaveBranchCustomerInput {
+  branchId: string;
+  customerId?: string;
+  name: string;
+  phone: string;
+  address?: string | null;
+  tax_code?: string | null;
+  contact_name?: string | null;
+  assigned_sales_id?: string | null;
+  is_active?: boolean;
+}
+
+export async function saveBranchCustomer(input: SaveBranchCustomerInput): Promise<Customer> {
+  const cleanName = input.name.trim();
+  const cleanPhone = normalizeCustomerPhoneKey(input.phone);
+  if (!cleanName) {
+    throw new Error('Vui lòng nhập tên cửa hàng.');
+  }
+  if (!cleanPhone) {
+    throw new Error('Vui lòng nhập số điện thoại cửa hàng.');
+  }
+
+  const payload = {
+    name: cleanName,
+    phone: cleanPhone,
+    address: input.address?.trim() || null,
+    tax_code: input.tax_code?.trim() || null,
+    contact_name: input.contact_name?.trim() || null,
+    customer_type: 'contractor' as CustomerType,
+    assigned_sales_id: input.assigned_sales_id || null,
+    is_active: input.is_active ?? true,
+  };
+
+  const supabase = createClient();
+  if (input.customerId) {
+    const { data, error } = await supabase
+      .from('customers')
+      .update(payload)
+      .eq('id', input.customerId)
+      .eq('branch_id', input.branchId)
+      .select('*')
+      .single();
+    throwIfError(error, 'Không thể cập nhật thông tin cửa hàng');
+    return mapCustomerRow(data as Record<string, unknown>);
+  }
+
+  const { data, error } = await supabase
+    .from('customers')
+    .insert({
+      branch_id: input.branchId,
+      ...payload,
+      debt_balance: 0,
+    })
+    .select('*')
+    .single();
+  throwIfError(error, 'Không thể thêm cửa hàng mới');
+  return mapCustomerRow(data as Record<string, unknown>);
+}
+
+export async function deleteBranchCustomerRpc(
+  customerId: string,
+  actorId: string
+): Promise<'deleted' | 'archived'> {
+  const supabase = createClient();
+  const { data, error } = await supabase.rpc('delete_branch_customer', {
+    p_customer_id: customerId,
+    p_actor_id: actorId,
+  });
+
+  if (!error && (data === 'deleted' || data === 'archived')) {
+    return data;
+  }
+
+  if (error && isMissingDatabaseArtifact(error, ['delete_branch_customer'])) {
+    const { error: delErr } = await supabase.from('customers').delete().eq('id', customerId);
+    if (!delErr) return 'deleted';
+    if (delErr.code === '23503') {
+      const { error: archErr } = await supabase
+        .from('customers')
+        .update({ is_active: false })
+        .eq('id', customerId);
+      throwIfError(archErr, 'Không thể lưu trữ cửa hàng này');
+      return 'archived';
+    }
+    throwIfError(delErr, 'Không thể xóa cửa hàng');
+  }
+
+  throwIfError(error, 'Không thể xóa cửa hàng');
+  return 'deleted';
+}
+
+export interface SaveTaxRecordInput {
+  branchId: string;
+  actorId: string;
+  taxId?: string;
+  period_key: string;
+  tax_type: TaxType;
+  tax_rate: number;
+  taxable_amount: number;
+  tax_amount: number;
+  status: TaxStatus;
+  reference_code?: string | null;
+  note?: string | null;
+  due_date?: string | null;
+  paid_at?: string | null;
+}
+
+export async function saveTaxRecord(input: SaveTaxRecordInput): Promise<TaxRecord> {
+  if (!input.period_key.trim()) {
+    throw new Error('Vui lòng nhập kỳ kê khai thuế (VD: 2026-12 hoặc 2026-Q4).');
+  }
+
+  const payload = {
+    period_key: input.period_key.trim(),
+    tax_type: input.tax_type,
+    tax_rate: Math.max(0, Number(input.tax_rate) || 0),
+    taxable_amount: Math.max(0, Math.round(Number(input.taxable_amount) || 0)),
+    tax_amount: Math.max(0, Math.round(Number(input.tax_amount) || 0)),
+    status: input.status,
+    reference_code: input.reference_code?.trim() || null,
+    note: input.note?.trim() || null,
+    due_date: input.due_date || null,
+    paid_at: input.status === 'paid' ? input.paid_at || new Date().toISOString().slice(0, 10) : null,
+    updated_at: new Date().toISOString(),
+  };
+
+  const supabase = createClient();
+  if (input.taxId) {
+    const { data, error } = await supabase
+      .from('tax_records')
+      .update(payload)
+      .eq('id', input.taxId)
+      .eq('branch_id', input.branchId)
+      .select('*')
+      .single();
+    throwIfError(error, 'Không thể cập nhật tờ khai thuế');
+    return mapTaxRecordRow(data as Record<string, unknown>);
+  }
+
+  const { data, error } = await supabase
+    .from('tax_records')
+    .insert({
+      branch_id: input.branchId,
+      created_by: input.actorId,
+      ...payload,
+    })
+    .select('*')
+    .single();
+  throwIfError(error, 'Không thể lưu hồ sơ thuế mới');
+  return mapTaxRecordRow(data as Record<string, unknown>);
+}
+
+export async function deleteTaxRecord(branchId: string, taxId: string): Promise<void> {
+  const supabase = createClient();
+  const { error } = await supabase
+    .from('tax_records')
+    .delete()
+    .eq('id', taxId)
+    .eq('branch_id', branchId);
+  throwIfError(error, 'Không thể xóa hồ sơ thuế');
+}
+
+export interface CreateExpenseRequestInput {
+  branchId: string;
+  actorId: string;
+  expenseType: BranchExpenseType;
+  amount: number;
+  paymentMethod: 'cash' | 'bank_transfer';
+  expenseDate: string;
+  description: string;
+}
+
+export async function createExpenseRequest(
+  input: CreateExpenseRequestInput
+): Promise<ExpenseRequest> {
+  const cleanDesc = input.description.trim();
+  const rounded = Math.round(Number(input.amount) || 0);
+  if (rounded <= 0) {
+    throw new Error('Số tiền đề nghị chi phải lớn hơn 0.');
+  }
+  if (!cleanDesc) {
+    throw new Error('Vui lòng nhập nội dung / lý do đề nghị chi.');
+  }
+
+  const supabase = createClient();
+  const { data, error } = await supabase
+    .from('expense_requests')
+    .insert({
+      branch_id: input.branchId,
+      expense_type: input.expenseType,
+      amount: rounded,
+      payment_method: input.paymentMethod,
+      expense_date: input.expenseDate || new Date().toISOString().slice(0, 10),
+      description: cleanDesc,
+      status: 'pending',
+      requested_by: input.actorId,
+    })
+    .select('*')
+    .single();
+
+  throwIfError(error, 'Không thể gửi yêu cầu chi tới Kế toán');
+  return mapExpenseRequestRow((data || {}) as Record<string, unknown>, new Map());
+}
+
+export async function reviewExpenseRequestRpc(
+  requestId: string,
+  actorId: string,
+  approved: boolean,
+  reviewNote?: string | null
+): Promise<void> {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('review_expense_request', {
+    p_request_id: requestId,
+    p_actor_id: actorId,
+    p_approved: approved,
+    p_review_note: reviewNote?.trim() || null,
+  });
+
+  throwIfError(error, approved ? 'Không thể duyệt yêu cầu chi' : 'Không thể từ chối yêu cầu chi');
 }

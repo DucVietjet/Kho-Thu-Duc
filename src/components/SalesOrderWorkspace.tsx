@@ -3,13 +3,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AdjustmentRequest,
-  CUSTOMER_TYPE_LABELS,
   Customer,
   CustomerType,
+  INVOICE_TYPE_LABELS,
+  InvoiceType,
   ORDER_STATUS_LABELS,
   Order,
   OrderStatus,
   PaymentMethod,
+  ROLE_PERMISSIONS,
   TileLot,
   TileProduct,
   UserProfile,
@@ -22,11 +24,12 @@ import {
   Banknote,
   Building2,
   Calculator,
+  Check,
   CheckCircle2,
   Clock,
-  CreditCard,
   Edit3,
   FileSpreadsheet,
+  FileText,
   Landmark,
   PackagePlus,
   Plus,
@@ -35,6 +38,7 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Store,
   Trash2,
   UserCheck,
   X,
@@ -43,13 +47,14 @@ import {
 export interface CreateSalesOrderPayload {
   customerId?: string | null;
   customerType: CustomerType;
+  invoiceType: InvoiceType;
   customerName: string;
   customerPhone: string;
   deliveryAddress: string;
   source: 'manual' | 'zalo_ai';
   zaloRawMessage?: string;
   depositAmount: number;
-  depositPaymentMethod: PaymentMethod;
+  depositPaymentMethod: Exclude<PaymentMethod, 'card'>;
   notes?: string;
   items: Array<{
     product_id: string;
@@ -79,6 +84,10 @@ interface SalesOrderWorkspaceProps {
   onCreateOrder: (newOrder: CreateSalesOrderPayload) => Promise<void> | void;
   onCreateAdjustmentRequest?: (
     input: CreateAdjustmentRequestPayload
+  ) => Promise<void> | void;
+  onReviewAdjustmentRequest?: (
+    requestId: string,
+    approved: boolean
   ) => Promise<void> | void;
   onAddExtraToOrder?: (
     orderId: string,
@@ -119,29 +128,21 @@ const SAMPLE_ZALO_MESSAGES = [
   'Chị Hương lấy 25 thùng gạch giả gỗ 40x80 giao 12 Lê Văn Lương Nhà Bè, 0918222333',
 ];
 
-const CUSTOMER_TYPES: CustomerType[] = [
-  'homeowner',
-  'contractor',
-  'designer',
-  'project',
-];
-
 const DEPOSIT_METHOD_OPTIONS: {
-  value: PaymentMethod;
+  value: Exclude<PaymentMethod, 'card'>;
   label: string;
   icon: typeof Banknote;
 }[] = [
   { value: 'bank_transfer', label: 'Chuyển khoản', icon: Landmark },
   { value: 'cash', label: 'Tiền mặt', icon: Banknote },
-  { value: 'card', label: 'Thẻ', icon: CreditCard },
 ];
 
-function isContractorTier(customerType: CustomerType): boolean {
-  return (
-    customerType === 'contractor' ||
-    customerType === 'designer' ||
-    customerType === 'project'
-  );
+function getProductSelectLabel(p: TileProduct): string {
+  const catPrefix =
+    p.product_category === 'sanitary_ware' || p.product_group === 'TBVS'
+      ? 'TBVS'
+      : `Nhóm ${p.product_group || 'I'}`;
+  return `[${catPrefix} | ${p.sku}] ${p.name}`;
 }
 
 function normalizePhone(phone?: string): string {
@@ -199,6 +200,7 @@ export default function SalesOrderWorkspace({
   adjustmentRequests = [],
   onCreateOrder,
   onCreateAdjustmentRequest,
+  onReviewAdjustmentRequest,
   onAddExtraToOrder,
   onRecordBreakage,
   onProcessReturn80,
@@ -213,10 +215,10 @@ export default function SalesOrderWorkspace({
   const [aiNote, setAiNote] = useState<string | null>(null);
   const [lastQrSeq, setLastQrSeq] = useState(0);
 
-  // Khách hàng & bảng giá (giá lẻ / giá thợ)
+  // Cửa hàng / khách hàng & loại hóa đơn
   const [customerSearch, setCustomerSearch] = useState('');
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
-  const [customerType, setCustomerType] = useState<CustomerType>('homeowner');
+  const [invoiceType, setInvoiceType] = useState<InvoiceType>('store');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [deliveryAddress, setDeliveryAddress] = useState('');
@@ -263,7 +265,9 @@ export default function SalesOrderWorkspace({
 
   const [depositAmount, setDepositAmount] = useState(0);
   const [depositPaymentMethod, setDepositPaymentMethod] =
-    useState<PaymentMethod>('bank_transfer');
+    useState<Exclude<PaymentMethod, 'card'>>('bank_transfer');
+  const [reviewingReqId, setReviewingReqId] = useState<string | null>(null);
+  const [reviewReqError, setReviewReqError] = useState<string | null>(null);
   const [orderNotes, setOrderNotes] = useState('');
   const [orderSource, setOrderSource] = useState<'manual' | 'zalo_ai'>('manual');
   const [submittingOrder, setSubmittingOrder] = useState(false);
@@ -287,7 +291,9 @@ export default function SalesOrderWorkspace({
   const [actionError, setActionError] = useState<string | null>(null);
 
   const isManager = currentUser.role === 'branch_manager';
-  const contractorPricing = isContractorTier(customerType);
+  const canApproveAdjustments =
+    isManager || ROLE_PERMISSIONS[currentUser.role]?.canApproveReturnsAndBreakage;
+  const contractorPricing = invoiceType === 'store';
 
   const productsById = useMemo(
     () => new Map(products.map((p) => [p.id, p])),
@@ -336,10 +342,11 @@ export default function SalesOrderWorkspace({
           ? product.contractor_price
           : product.retail_price
         : 0;
-      const qtyBoxes = Math.max(1, Math.trunc(line.qtyBoxes || 1));
-      const lineTotal = qtyBoxes * unitPrice;
-      const lineSqm = product ? qtyBoxes * product.sqm_per_box : 0;
-      const lineWeightKg = product ? qtyBoxes * product.weight_kg_per_box : 0;
+        const isTile = !product || product.product_category !== 'sanitary_ware';
+        const qtyBoxes = Math.max(1, Math.trunc(line.qtyBoxes || 1));
+        const lineTotal = qtyBoxes * unitPrice;
+        const lineSqm = product && isTile ? qtyBoxes * product.sqm_per_box : 0;
+        const lineWeightKg = product ? qtyBoxes * product.weight_kg_per_box : 0;
       const availableBoxes = lot
         ? Math.max(0, lot.qty_on_hand - lot.qty_reserved)
         : 0;
@@ -409,9 +416,9 @@ export default function SalesOrderWorkspace({
   }, [customers, customerSearch]);
 
   const scopedOrders = useMemo(() => {
-    if (isManager) return orders;
+    if (canApproveAdjustments) return orders;
     return orders.filter((o) => o.sales_id === currentUser.id);
-  }, [orders, isManager, currentUser.id]);
+  }, [orders, canApproveAdjustments, currentUser.id]);
 
   const filteredOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase();
@@ -433,14 +440,14 @@ export default function SalesOrderWorkspace({
 
   const visibleRequests = useMemo(() => {
     return adjustmentRequests.filter((req) => {
-      if (isManager) return true;
+      if (canApproveAdjustments) return true;
       const linkedOrder = ordersById.get(req.order_id);
       return (
         req.requested_by === currentUser.id ||
         linkedOrder?.sales_id === currentUser.id
       );
     });
-  }, [adjustmentRequests, isManager, ordersById, currentUser.id]);
+  }, [adjustmentRequests, canApproveAdjustments, ordersById, currentUser.id]);
 
   const pendingCountByOrderId = useMemo(() => {
     const map = new Map<string, number>();
@@ -457,7 +464,6 @@ export default function SalesOrderWorkspace({
     setCustomerName(customer.name);
     setCustomerPhone(customer.phone);
     setDeliveryAddress(customer.address || '');
-    setCustomerType(customer.customer_type);
     setCustomerSearch('');
     setOrderError(null);
   };
@@ -467,7 +473,6 @@ export default function SalesOrderWorkspace({
     setCustomerName('');
     setCustomerPhone('');
     setDeliveryAddress('');
-    setCustomerType('homeowner');
     setOrderError(null);
   };
 
@@ -538,10 +543,8 @@ export default function SalesOrderWorkspace({
         setCustomerName(matchedCustomer.name);
         setCustomerPhone(matchedCustomer.phone);
         setDeliveryAddress(data.deliveryAddress || matchedCustomer.address || '');
-        setCustomerType(matchedCustomer.customer_type);
       } else {
         setSelectedCustomerId(null);
-        setCustomerType('homeowner');
         setCustomerName(data.customerName || '');
         setCustomerPhone(data.customerPhone || '');
         setDeliveryAddress(data.deliveryAddress || '');
@@ -561,7 +564,7 @@ export default function SalesOrderWorkspace({
           },
         ]);
         const tierLabel = matchedCustomer
-          ? ` | Khớp khách hàng ${matchedCustomer.name} (${CUSTOMER_TYPE_LABELS[matchedCustomer.customer_type]})`
+          ? ` | Khớp cửa hàng ${matchedCustomer.name}`
           : '';
         setAiNote(
           `AI (NLP Tiếng Việt) đã trích xuất thành công${
@@ -621,7 +624,8 @@ export default function SalesOrderWorkspace({
     try {
       await onCreateOrder({
         customerId: selectedCustomerId,
-        customerType,
+        customerType: invoiceType === 'store' ? 'contractor' : 'homeowner',
+        invoiceType,
         customerName: customerName.trim(),
         customerPhone: customerPhone.trim(),
         deliveryAddress: deliveryAddress.trim(),
@@ -636,7 +640,7 @@ export default function SalesOrderWorkspace({
       });
 
       setSelectedCustomerId(null);
-      setCustomerType('homeowner');
+      setInvoiceType('store');
       setCustomerName('');
       setCustomerPhone('');
       setDeliveryAddress('');
@@ -734,7 +738,7 @@ export default function SalesOrderWorkspace({
           actionQty
         );
       } else if (editAction === 'breakage') {
-        if (isManager && onRecordBreakage) {
+        if (canApproveAdjustments && onRecordBreakage) {
           await onRecordBreakage(
             editingOrder.id,
             selectedOrderItem.product_id,
@@ -752,17 +756,9 @@ export default function SalesOrderWorkspace({
             unitPrice: selectedOrderItem.unit_price,
             note: cleanNote,
           });
-        } else if (onRecordBreakage) {
-          await onRecordBreakage(
-            editingOrder.id,
-            selectedOrderItem.product_id,
-            selectedOrderItem.lot_id,
-            actionQty,
-            cleanNote
-          );
         }
       } else if (editAction === 'return80') {
-        if (isManager && onProcessReturn80) {
+        if (canApproveAdjustments && onProcessReturn80) {
           await onProcessReturn80(
             editingOrder.id,
             selectedOrderItem.product_id,
@@ -780,14 +776,6 @@ export default function SalesOrderWorkspace({
             unitPrice: selectedOrderItem.unit_price,
             note: cleanNote,
           });
-        } else if (onProcessReturn80) {
-          await onProcessReturn80(
-            editingOrder.id,
-            selectedOrderItem.product_id,
-            selectedOrderItem.lot_id,
-            actionQty,
-            cleanNote
-          );
         }
       }
 
@@ -827,8 +815,8 @@ export default function SalesOrderWorkspace({
                 onClick={onOpenImportModal}
                 className="min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
-                <span>Nhập Khách hàng Excel/PDF</span>
+                <FileSpreadsheet className="w-4 h-4 text-[#0E7490] shrink-0" aria-hidden="true" />
+                <span>Nhập Cửa hàng Excel/PDF</span>
               </button>
             )}
           </div>
@@ -953,11 +941,11 @@ export default function SalesOrderWorkspace({
               <span
                 className={`text-xs px-2.5 py-1 rounded-md border font-semibold ${
                   contractorPricing
-                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                    ? 'bg-[#ECFBFE] border-[#99E2F3] text-[#0C4A6E]'
                     : 'bg-slate-100 border-slate-200 text-slate-700'
                 }`}
               >
-                {contractorPricing ? 'Đang áp giá thợ' : 'Đang áp giá lẻ'}
+                {contractorPricing ? 'Bảng giá Cửa hàng' : 'Bảng giá Người tiêu dùng'}
               </span>
               {orderSource === 'zalo_ai' && (
                 <span className="text-xs px-2.5 py-1 rounded-md border border-amber-200 bg-amber-50 text-amber-800 font-medium">
@@ -977,7 +965,7 @@ export default function SalesOrderWorkspace({
             </div>
           )}
 
-          {/* Chọn khách hàng có sẵn */}
+          {/* Chọn Cửa hàng có sẵn */}
           {customers.length > 0 && (
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -986,7 +974,7 @@ export default function SalesOrderWorkspace({
                   className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5"
                 >
                   <Building2 className="w-4 h-4 text-slate-600 shrink-0" aria-hidden="true" />
-                  <span>Chọn khách hàng / Nhà thầu có sẵn</span>
+                  <span>Chọn Cửa hàng có sẵn</span>
                 </label>
                 {selectedCustomer && (
                   <button
@@ -994,21 +982,22 @@ export default function SalesOrderWorkspace({
                     onClick={handleClearSelectedCustomer}
                     className="min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer"
                   >
-                    Bỏ chọn / Nhập khách mới
+                    Bỏ chọn / Nhập cửa hàng mới
                   </button>
                 )}
               </div>
 
               {selectedCustomer ? (
-                <div className="rounded-lg border border-emerald-300 bg-white px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="rounded-lg border border-[#31C3E3] bg-white px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 min-w-0">
-                    <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                    <UserCheck className="w-4 h-4 text-[#0E7490] shrink-0" aria-hidden="true" />
                     <div className="min-w-0">
                       <div className="font-semibold text-slate-900 truncate">
                         {selectedCustomer.name}
                       </div>
                       <div className="text-slate-500 font-mono tabular-nums">
-                        {selectedCustomer.phone} | {CUSTOMER_TYPE_LABELS[selectedCustomer.customer_type]}
+                        {selectedCustomer.phone}
+                        {selectedCustomer.tax_code ? ` | MST: ${selectedCustomer.tax_code}` : ''}
                       </div>
                     </div>
                   </div>
@@ -1030,41 +1019,32 @@ export default function SalesOrderWorkspace({
                       type="search"
                       value={customerSearch}
                       onChange={(e) => setCustomerSearch(e.target.value)}
-                      placeholder="Tìm tên khách, thầu, SĐT để tự áp giá..."
+                      placeholder="Tìm tên cửa hàng, SĐT, địa chỉ..."
                       className="w-full min-h-[44px] pl-9 pr-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900"
                     />
                   </div>
                   {matchingCustomers.length > 0 && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto">
-                      {matchingCustomers.map((c) => {
-                        const isTier = isContractorTier(c.customer_type);
-                        return (
-                          <button
-                            key={c.id}
-                            type="button"
-                            onClick={() => handleSelectCustomer(c)}
-                            className="min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 bg-white hover:border-slate-400 hover:bg-slate-50 text-left flex items-center justify-between gap-2 cursor-pointer"
-                          >
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-slate-900 truncate">
-                                {c.name}
-                              </div>
-                              <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate">
-                                {c.phone}
-                              </div>
+                      {matchingCustomers.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => handleSelectCustomer(c)}
+                          className="min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 bg-white hover:border-[#31C3E3] hover:bg-[#ECFBFE]/40 text-left flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-900 truncate">
+                              {c.name}
                             </div>
-                            <span
-                              className={`text-[11px] px-2 py-0.5 rounded border shrink-0 font-medium ${
-                                isTier
-                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                                  : 'bg-slate-100 border-slate-200 text-slate-700'
-                              }`}
-                            >
-                              {CUSTOMER_TYPE_LABELS[c.customer_type]}
-                            </span>
-                          </button>
-                        );
-                      })}
+                            <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate">
+                              {c.phone}
+                            </div>
+                          </div>
+                          <span className="text-[11px] px-2 py-0.5 rounded border border-[#99E2F3] bg-[#ECFBFE] text-[#0C4A6E] shrink-0 font-medium">
+                            Cửa hàng
+                          </span>
+                        </button>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -1072,52 +1052,71 @@ export default function SalesOrderWorkspace({
             </div>
           )}
 
-          {/* Phân loại khách hàng áp dụng bảng giá */}
+          {/* Chọn loại hóa đơn (Cửa hàng vs Người tiêu dùng) */}
           <div className="space-y-1.5">
             <span className="block text-xs font-medium text-slate-700">
-              Nhóm khách hàng & Bảng giá áp dụng
+              Loại hóa đơn & Bảng giá áp dụng
             </span>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {CUSTOMER_TYPES.map((typeKey) => {
-                const active = customerType === typeKey;
-                const isTier = isContractorTier(typeKey);
-                return (
-                  <button
-                    key={typeKey}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setCustomerType(typeKey)}
-                    className={`min-h-[44px] px-2.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-slate-900 border-slate-900 text-white'
-                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                aria-pressed={invoiceType === 'store'}
+                onClick={() => setInvoiceType('store')}
+                className={`min-h-[44px] px-3 py-2 rounded-lg border text-left flex items-center gap-2.5 transition-colors cursor-pointer ${
+                  invoiceType === 'store'
+                    ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Store className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <div>
+                  <div className="text-xs font-semibold">{INVOICE_TYPE_LABELS.store}</div>
+                  <div
+                    className={`text-[11px] ${
+                      invoiceType === 'store' ? 'text-slate-900' : 'text-slate-500'
                     }`}
                   >
-                    <div>{CUSTOMER_TYPE_LABELS[typeKey]}</div>
-                    <div
-                      className={`text-[11px] font-normal ${
-                        active ? 'text-slate-300' : isTier ? 'text-emerald-700' : 'text-slate-500'
-                      }`}
-                    >
-                      {isTier ? 'Giá thợ' : 'Giá lẻ'}
-                    </div>
-                  </button>
-                );
-              })}
+                    Áp giá Cửa hàng / Đại lý (Khách trực tiếp)
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={invoiceType === 'consumer'}
+                onClick={() => setInvoiceType('consumer')}
+                className={`min-h-[44px] px-3 py-2 rounded-lg border text-left flex items-center gap-2.5 transition-colors cursor-pointer ${
+                  invoiceType === 'consumer'
+                    ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <FileText className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <div>
+                  <div className="text-xs font-semibold">{INVOICE_TYPE_LABELS.consumer}</div>
+                  <div
+                    className={`text-[11px] ${
+                      invoiceType === 'consumer' ? 'text-slate-900' : 'text-slate-500'
+                    }`}
+                  >
+                    Áp giá bán lẻ tiêu dùng
+                  </div>
+                </div>
+              </button>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label htmlFor="order-customer-name" className="text-xs font-medium text-slate-600">
-                Tên khách hàng / Thầu *
+                Tên Cửa hàng / Khách mua *
               </label>
               <input
                 id="order-customer-name"
                 required
                 value={customerName}
                 onChange={(e) => setCustomerName(e.target.value)}
-                placeholder="VD: Anh Minh (Nhà thầu)"
+                placeholder="VD: Cửa hàng VLXD Minh Phát"
                 className="w-full min-h-[44px] mt-1 rounded-xl border border-slate-300 px-3 text-sm"
               />
             </div>
@@ -1162,15 +1161,15 @@ export default function SalesOrderWorkspace({
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-700">
-                Chi tiết gạch & Lô màu ({resolvedLines.length} dòng)
+                Chi tiết sản phẩm trong đơn ({resolvedLines.length} mẫu)
               </span>
               <button
                 type="button"
                 onClick={handleAddOrderLine}
-                className="min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[44px] px-3 rounded-lg border border-[#31C3E3] bg-[#ECFBFE] hover:bg-[#D4F4FC] text-xs font-semibold text-[#0C4A6E] inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Thêm mã gạch</span>
+                <span>Thêm mẫu hàng vào đơn</span>
               </button>
             </div>
 
@@ -1181,10 +1180,10 @@ export default function SalesOrderWorkspace({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-slate-700">
-                    Dòng #{idx + 1}
+                    Mẫu #{idx + 1}
                     {row.product ? (
-                      <span className="ml-2 font-mono tabular-nums text-emerald-700">
-                        {formatVND(row.unitPrice)}/thùng
+                      <span className="ml-2 font-mono tabular-nums text-[#0E7490]">
+                        {formatVND(row.unitPrice)}/{row.product.unit_label || 'Thùng'}
                       </span>
                     ) : null}
                   </span>
@@ -1192,7 +1191,7 @@ export default function SalesOrderWorkspace({
                     <button
                       type="button"
                       onClick={() => handleRemoveOrderLine(row.key)}
-                      aria-label={`Xóa dòng gạch ${idx + 1}`}
+                      aria-label={`Xóa dòng sản phẩm ${idx + 1}`}
                       className="min-h-[44px] min-w-[44px] rounded-lg border border-slate-200 bg-white hover:bg-red-50 text-red-600 flex items-center justify-center cursor-pointer"
                     >
                       <Trash2 className="w-4 h-4" aria-hidden="true" />
@@ -1206,7 +1205,7 @@ export default function SalesOrderWorkspace({
                       htmlFor={`line-prod-${row.key}`}
                       className="text-xs font-medium text-slate-600"
                     >
-                      Mã gạch ốp tường *
+                      Chọn Gạch kiến trúc / TBVS *
                     </label>
                     <select
                       id={`line-prod-${row.key}`}
@@ -1217,7 +1216,7 @@ export default function SalesOrderWorkspace({
                       className="w-full min-h-[44px] mt-1 rounded-xl border border-slate-300 px-3 text-sm bg-white"
                     >
                       {activeProducts.length === 0 ? (
-                        <option value="">Chưa có mã gạch đang mở bán</option>
+                        <option value="">Chưa có sản phẩm đang mở bán</option>
                       ) : (
                         activeProducts.map((p) => {
                           const tierPrice = contractorPricing
@@ -1225,7 +1224,7 @@ export default function SalesOrderWorkspace({
                             : p.retail_price;
                           return (
                             <option key={p.id} value={p.id}>
-                              [{p.sku}] {p.name} ({formatVND(tierPrice)}/thùng)
+                              {getProductSelectLabel(p)} ({formatVND(tierPrice)}/{p.unit_label || 'Thùng'})
                             </option>
                           );
                         })
@@ -1238,7 +1237,7 @@ export default function SalesOrderWorkspace({
                       htmlFor={`line-lot-${row.key}`}
                       className="text-xs font-medium text-slate-600"
                     >
-                      Chọn Lô màu (Lot / Shade) *
+                      Chọn Lô / Kho hàng *
                     </label>
                     <select
                       id={`line-lot-${row.key}`}
@@ -1254,7 +1253,7 @@ export default function SalesOrderWorkspace({
                         row.productLots.map((l) => (
                           <option key={l.id} value={l.id}>
                             {l.lot_code} ({l.shade_tone}) - Khả dụng:{' '}
-                            {Math.max(0, l.qty_on_hand - l.qty_reserved)} thùng
+                            {Math.max(0, l.qty_on_hand - l.qty_reserved)} {row.product?.unit_label || 'thùng'}
                           </option>
                         ))
                       )}
@@ -1268,7 +1267,7 @@ export default function SalesOrderWorkspace({
                       htmlFor={`line-qty-${row.key}`}
                       className="text-xs font-medium text-slate-600"
                     >
-                      Số lượng (Thùng)
+                      Số lượng ({row.product?.unit_label || 'Thùng'})
                     </label>
                     <input
                       id={`line-qty-${row.key}`}
@@ -1288,7 +1287,9 @@ export default function SalesOrderWorkspace({
                       Tạm tính: {formatVND(row.lineTotal)}
                     </div>
                     <div className="text-slate-500">
-                      {row.lineSqm.toFixed(2)} m² | {row.lineWeightKg.toFixed(1)} kg
+                      {row.product?.product_category === 'sanitary_ware'
+                        ? `${row.qtyBoxes} ${row.product?.unit_label || 'Bộ'} | ${row.lineWeightKg.toFixed(1)} kg`
+                        : `${row.lineSqm.toFixed(2)} m² | ${row.lineWeightKg.toFixed(1)} kg`}
                     </div>
                   </div>
                 </div>
@@ -1329,7 +1330,7 @@ export default function SalesOrderWorkspace({
               <span className="block text-xs font-medium text-slate-600">
                 Hình thức nhận cọc
               </span>
-              <div className="grid grid-cols-3 gap-1.5 mt-1">
+              <div className="grid grid-cols-2 gap-2 mt-1">
                 {DEPOSIT_METHOD_OPTIONS.map((opt) => {
                   const Icon = opt.icon;
                   const active = depositPaymentMethod === opt.value;
@@ -1339,9 +1340,9 @@ export default function SalesOrderWorkspace({
                       type="button"
                       aria-pressed={active}
                       onClick={() => setDepositPaymentMethod(opt.value)}
-                      className={`min-h-[44px] px-2 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
+                      className={`min-h-[44px] px-2 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer ${
                         active
-                          ? 'bg-slate-900 border-slate-900 text-white'
+                          ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950 font-semibold'
                           : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
                       }`}
                     >
@@ -1370,7 +1371,7 @@ export default function SalesOrderWorkspace({
 
             <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 flex flex-col justify-center">
               <span className="text-xs text-slate-500">
-                Tổng thành tiền ({contractorPricing ? 'giá thợ' : 'giá lẻ'})
+                Tổng thành tiền ({contractorPricing ? 'giá Cửa hàng' : 'giá Người tiêu dùng'})
               </span>
               <span className="text-base font-bold font-mono tabular-nums text-slate-900">
                 {formatVND(orderTotals.totalAmount)}
@@ -1384,7 +1385,7 @@ export default function SalesOrderWorkspace({
           <button
             type="submit"
             disabled={submittingOrder || orderTotals.stockConflicts.length > 0}
-            className="w-full min-h-[44px] py-2.5 rounded-lg bg-[#059669] hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-600 text-white font-semibold text-sm transition-colors duration-150 cursor-pointer disabled:cursor-not-allowed"
+            className="w-full min-h-[44px] py-2.5 rounded-lg bg-[#31C3E3] hover:bg-[#22B2D3] disabled:bg-slate-300 disabled:text-slate-600 text-slate-950 font-semibold text-sm transition-colors duration-150 cursor-pointer disabled:cursor-not-allowed"
           >
             {submittingOrder ? 'Đang tạo đơn hàng...' : 'Tạo đơn hàng'}
           </button>
@@ -1406,53 +1407,122 @@ export default function SalesOrderWorkspace({
               <span>Phiếu yêu cầu Bể vỡ & Hoàn hàng 80% ({visibleRequests.length})</span>
             </h3>
             <span className="text-xs text-slate-500">
-              Phiếu NVKD gửi cần Trưởng chi nhánh duyệt trước khi trừ/cộng tồn kho
+              {canApproveAdjustments
+                ? 'NVKD và Trưởng chi nhánh có thể duyệt hoặc từ chối trực tiếp phiếu hoàn / vỡ'
+                : 'Phiếu đang chờ duyệt trước khi cập nhật tồn kho'}
             </span>
           </div>
 
+          {reviewReqError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+              <span>{reviewReqError}</span>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {visibleRequests.slice(0, 6).map((req) => {
+            {visibleRequests.slice(0, 8).map((req) => {
               const ord = ordersById.get(req.order_id);
               const prod = productsById.get(req.product_id);
               const lot = lotsById.get(req.lot_id);
+              const isBusyReq = reviewingReqId === req.id;
               return (
                 <div
                   key={req.id}
-                  className="rounded-lg border border-slate-200 bg-slate-50 p-3 flex items-start justify-between gap-3 text-xs"
+                  className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs"
                 >
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-bold font-mono tabular-nums text-slate-900">
-                        {req.order_code || ord?.order_code || 'Đơn hàng'}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded border font-medium ${
-                          req.request_type === 'breakage_replace'
-                            ? 'bg-red-50 text-red-800 border-red-200'
-                            : 'bg-blue-50 text-blue-800 border-blue-200'
-                        }`}
-                      >
-                        {req.request_type === 'breakage_replace'
-                          ? 'Xuất bù bể vỡ'
-                          : 'Hoàn hàng 80%'}
-                      </span>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold font-mono tabular-nums text-slate-900">
+                          {req.order_code || ord?.order_code || 'Đơn hàng'}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded border font-medium ${
+                            req.request_type === 'breakage_replace'
+                              ? 'bg-red-50 text-red-800 border-red-200'
+                              : 'bg-blue-50 text-blue-800 border-blue-200'
+                          }`}
+                        >
+                          {req.request_type === 'breakage_replace'
+                            ? 'Xuất bù bể vỡ'
+                            : 'Hoàn hàng 80%'}
+                        </span>
+                      </div>
+                      <div className="text-slate-700 font-mono tabular-nums">
+                        {req.product_sku || prod?.sku || 'SKU'} | Lô{' '}
+                        {req.lot_code || lot?.lot_code || 'N/A'} | {req.qty_boxes}{' '}
+                        {prod?.unit_label || 'thùng'}
+                      </div>
+                      {req.note && (
+                        <div className="text-slate-600 truncate">{req.note}</div>
+                      )}
                     </div>
-                    <div className="text-slate-700 font-mono tabular-nums">
-                      {req.product_sku || prod?.sku || 'SKU'} | Lô{' '}
-                      {req.lot_code || lot?.lot_code || 'N/A'} | {req.qty_boxes} thùng
-                    </div>
-                    {req.note && (
-                      <div className="text-slate-600 truncate">{req.note}</div>
-                    )}
+
+                    <span
+                      className={`px-2.5 py-1 rounded border font-semibold shrink-0 ${getAdjustmentStatusClasses(
+                        req.status
+                      )}`}
+                    >
+                      {getAdjustmentStatusLabel(req.status)}
+                    </span>
                   </div>
 
-                  <span
-                    className={`px-2.5 py-1 rounded border font-semibold shrink-0 ${getAdjustmentStatusClasses(
-                      req.status
-                    )}`}
-                  >
-                    {getAdjustmentStatusLabel(req.status)}
-                  </span>
+                  {canApproveAdjustments &&
+                    onReviewAdjustmentRequest &&
+                    req.status === 'pending' && (
+                      <div className="flex gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={isBusyReq}
+                          onClick={async () => {
+                            setReviewReqError(null);
+                            setReviewingReqId(req.id);
+                            try {
+                              await onReviewAdjustmentRequest(req.id, true);
+                            } catch (err) {
+                              setReviewReqError(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Không thể duyệt phiếu hoàn/vỡ.'
+                              );
+                            } finally {
+                              setReviewingReqId(null);
+                            }
+                          }}
+                          className="flex-1 min-h-[44px] px-3 rounded-lg bg-[#31C3E3] hover:bg-[#22B2D3] text-slate-950 font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>{isBusyReq ? 'Đang duyệt...' : 'Duyệt Hoàn/Vỡ'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusyReq}
+                          onClick={async () => {
+                            setReviewReqError(null);
+                            setReviewingReqId(req.id);
+                            try {
+                              await onReviewAdjustmentRequest(req.id, false);
+                            } catch (err) {
+                              setReviewReqError(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Không thể từ chối phiếu hoàn/vỡ.'
+                              );
+                            } finally {
+                              setReviewingReqId(null);
+                            }
+                          }}
+                          className="min-h-[44px] px-3 rounded-lg border border-red-300 bg-white hover:bg-red-50 text-red-700 font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Từ chối</span>
+                        </button>
+                      </div>
+                    )}
                 </div>
               );
             })}
@@ -1794,13 +1864,13 @@ export default function SalesOrderWorkspace({
                 {editAction === 'addon' &&
                   'Khách mua thêm trước xuất kho: cộng thêm số thùng vào đơn hàng và giữ tồn kho theo lô tương ứng.'}
                 {editAction === 'breakage' &&
-                  (isManager
-                    ? 'Trưởng chi nhánh xử lý trực tiếp: xuất bù thùng mới từ kho và tự động ghi nhận chi phí bể vỡ chi nhánh.'
-                    : 'NVKD gửi phiếu yêu cầu xuất bù bể vỡ: Trưởng chi nhánh duyệt sẽ trừ tồn kho và hạch toán chi phí.')}
+                  (canApproveAdjustments
+                    ? 'Xử lý & duyệt trực tiếp: xuất bù số lượng mới từ kho và tự động ghi nhận chi phí bể vỡ chi nhánh.'
+                    : 'Gửi phiếu yêu cầu xuất bù bể vỡ chờ duyệt trước khi trừ tồn kho.')}
                 {editAction === 'return80' &&
-                  (isManager
-                    ? 'Trưởng chi nhánh xử lý trực tiếp: nhập lại số thùng vào kho, hoàn 80% giá trị (ưu tiên trừ công nợ trước) và giữ 20% vào lợi nhuận.'
-                    : 'NVKD gửi phiếu yêu cầu hoàn hàng 80%: Trưởng chi nhánh duyệt sẽ nhập lại kho, trừ công nợ / hoàn 80% và ghi nhận 20% lợi nhuận.')}
+                  (canApproveAdjustments
+                    ? 'Xử lý & duyệt trực tiếp: nhập lại hàng vào kho, hoàn 80% giá trị (ưu tiên trừ công nợ trước) và giữ 20% vào lợi nhuận.'
+                    : 'Gửi phiếu yêu cầu hoàn hàng 80% chờ duyệt trước khi nhập kho.')}
               </div>
 
               {editingOrder.items.length > 0 && (
@@ -1879,9 +1949,9 @@ export default function SalesOrderWorkspace({
                 >
                   {submittingAction
                     ? 'Đang gửi...'
-                    : !isManager && (editAction === 'breakage' || editAction === 'return80')
-                      ? 'Gửi phiếu chờ Trưởng CN duyệt'
-                      : 'Xác nhận thực hiện'}
+                    : !canApproveAdjustments && (editAction === 'breakage' || editAction === 'return80')
+                      ? 'Gửi phiếu chờ duyệt'
+                      : 'Xác nhận Duyệt & Thực hiện'}
                 </button>
               </div>
             </div>

@@ -75,7 +75,7 @@ export default function LoginPage() {
     <main className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4">
       <div className="max-w-sm w-full bg-white rounded-xl border border-slate-200 overflow-hidden">
         <div className="p-5 sm:p-6 border-b border-slate-200 flex items-center gap-3">
-          <div className="p-2.5 bg-slate-900 rounded-lg text-white shrink-0">
+          <div className="p-2.5 bg-[#31C3E3] rounded-lg text-slate-950 shrink-0">
             <Layers className="w-5 h-5" aria-hidden="true" />
           </div>
           <div className="min-w-0">

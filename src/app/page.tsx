@@ -21,9 +21,12 @@ import {
   bulkUpsertCustomers,
   collectCustomerDebtRpc,
   createAdjustmentRequest,
+  createExpenseRequest,
   createOrderRpc,
+  deleteBranchCustomerRpc,
   deleteOrArchiveProductRpc,
   deleteStaffInvitation,
+  deleteTaxRecord,
   driverAcceptOrderRpc,
   driverConfirmDeliveryRpc,
   exportOrderRpc,
@@ -32,11 +35,15 @@ import {
   fetchCurrentUserProfile,
   formatSupabaseError,
   recordOperatingExpenseRpc,
+  reviewExpenseRequestRpc,
+  saveBranchCustomer,
+  saveTaxRecord,
   saveTileProduct,
   setupOrUpdateBranchRpc,
   type StaffProfilePatch,
   updateStaffProfile,
   uploadPodImage,
+  upsertMonthlySalesTargetsRpc,
   warehouseStocktakeAdjustRpc,
 } from '@/lib/supabase/data-service';
 import { normalizeVietnamPhone } from '@/lib/file-importer';
@@ -49,10 +56,17 @@ import WarehouseWorkspace, { type SaveWarehouseProductPayload } from '@/componen
 import DriverPodWorkspace, {
   type DriverPodConfirmPayload,
 } from '@/components/DriverPodWorkspace';
+import AccountantWorkspace, {
+  type SaveStoreFormPayload,
+  type SaveTaxFormPayload,
+} from '@/components/AccountantWorkspace';
 import StaffWorkspace, { type AddStaffPayload } from '@/components/StaffWorkspace';
 import ManagerReportWorkspace, {
   type RecordOperatingExpensePayload,
 } from '@/components/ManagerReportWorkspace';
+import ExpenseRequestModal, {
+  type CreateExpenseRequestPayload,
+} from '@/components/ExpenseRequestModal';
 import ImportDataModal, { type ImportMode } from '@/components/ImportDataModal';
 import OrderPrintSheet from '@/components/OrderPrintSheet';
 import QrLabelModal, { type QrLabelTarget } from '@/components/QrLabelModal';
@@ -61,6 +75,7 @@ import {
   AlertCircle,
   BarChart3,
   Building2,
+  Calculator,
   CheckCircle2,
   Clock,
   FileSpreadsheet,
@@ -70,6 +85,7 @@ import {
   MoreHorizontal,
   Pencil,
   QrCode,
+  ReceiptText,
   RefreshCw,
   ShoppingCart,
   Truck,
@@ -79,7 +95,14 @@ import {
   X,
 } from 'lucide-react';
 
-type TabKey = 'sales' | 'debt' | 'warehouse' | 'driver' | 'staff' | 'manager_report';
+type TabKey =
+  | 'sales'
+  | 'debt'
+  | 'warehouse'
+  | 'driver'
+  | 'accounting'
+  | 'staff'
+  | 'manager_report';
 
 const EMPTY_SNAPSHOT: BranchSnapshot = {
   branch: null,
@@ -95,6 +118,9 @@ const EMPTY_SNAPSHOT: BranchSnapshot = {
   returns: [],
   cashflow: [],
   auditLogs: [],
+  monthlySalesTargets: [],
+  taxRecords: [],
+  expenseRequests: [],
 };
 
 function formatVnd(amount: number): string {
@@ -136,6 +162,7 @@ export default function BranchOperationsApp() {
   const [printOrder, setPrintOrder] = useState<Order | null>(null);
   const [qrLabelTarget, setQrLabelTarget] = useState<QrLabelTarget | null>(null);
   const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [expenseRequestModalOpen, setExpenseRequestModalOpen] = useState(false);
 
   // Điều hướng chọn nhanh từ Quét QR
   const [qrSalesSelection, setQrSalesSelection] = useState<{
@@ -374,12 +401,17 @@ export default function BranchOperationsApp() {
     returns,
     cashflow,
     auditLogs,
+    monthlySalesTargets,
+    taxRecords,
+    expenseRequests,
   } = effectiveSnapshot;
 
   const drivers = useMemo(
     () =>
       staffList.filter(
-        (s) => (s.role === 'driver' || s.role === 'branch_manager') && s.is_active !== false
+        (s) =>
+          (s.role === 'driver' || s.role === 'sales' || s.role === 'branch_manager') &&
+          s.is_active !== false
       ),
     [staffList]
   );
@@ -424,7 +456,7 @@ export default function BranchOperationsApp() {
             <button
               type="button"
               onClick={handleRetryLoad}
-              className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+              className="min-h-[44px] px-4 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] text-slate-950 text-xs font-semibold cursor-pointer"
             >
               Thử lại
             </button>
@@ -459,7 +491,7 @@ export default function BranchOperationsApp() {
           <button
             type="button"
             onClick={handleSignOut}
-            className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+            className="min-h-[44px] inline-flex items-center gap-2 px-5 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] text-slate-950 text-xs font-semibold cursor-pointer"
           >
             <LogOut className="w-4 h-4" aria-hidden="true" />
             <span>Đăng xuất</span>
@@ -479,12 +511,12 @@ export default function BranchOperationsApp() {
           <h2 className="text-lg font-bold text-slate-900">Tài khoản đang chờ cấp quyền</h2>
           <p className="text-sm text-slate-600">
             Bạn đã đăng nhập bằng <strong>{currentUser.email}</strong>. Vui lòng liên hệ{' '}
-            <strong>Trưởng chi nhánh</strong> để gán chi nhánh và vai trò (NVKD, Thủ kho, hoặc Tài xế) trong hệ thống.
+            <strong>Trưởng chi nhánh</strong> để gán chi nhánh và vai trò (NVKD, Kế toán, Thủ kho, hoặc Tài xế) trong hệ thống.
           </p>
           <button
             type="button"
             onClick={handleSignOut}
-            className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] text-slate-950 text-xs font-semibold cursor-pointer"
           >
             <LogOut className="w-4 h-4" aria-hidden="true" />
             <span>Đăng xuất</span>
@@ -541,7 +573,7 @@ export default function BranchOperationsApp() {
       <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4">
         <div className="max-w-lg w-full bg-white rounded-xl border border-slate-200 p-6 space-y-5">
           <div className="flex items-start gap-3">
-            <div className="p-2.5 rounded-lg bg-slate-900 text-white shrink-0">
+            <div className="p-2.5 rounded-lg bg-[#31C3E3] text-slate-950 shrink-0">
               <Building2 className="w-5 h-5" aria-hidden="true" />
             </div>
             <div className="space-y-1">
@@ -667,7 +699,7 @@ export default function BranchOperationsApp() {
               <button
                 type="button"
                 onClick={handleRetryLoad}
-                className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                className="min-h-[44px] px-4 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] text-slate-950 text-xs font-semibold cursor-pointer"
               >
                 Tải lại
               </button>
@@ -701,7 +733,7 @@ export default function BranchOperationsApp() {
             <button
               type="button"
               onClick={handleRetryLoad}
-              className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+              className="min-h-[44px] px-4 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] text-slate-950 text-xs font-semibold cursor-pointer"
             >
               Thử lại
             </button>
@@ -725,8 +757,9 @@ export default function BranchOperationsApp() {
   const allowedTabs: Record<TabKey, boolean> = {
     sales: perms.canCreateEditOrders,
     debt: perms.canViewDebts,
-    warehouse: perms.canWarehouseExportImport,
+    warehouse: perms.canWarehouseExportImport || perms.canViewInventory,
     driver: perms.canDeliverAndUploadPOD || isManager,
+    accounting: perms.canManageStoresAndTax,
     staff: perms.canManageStaff,
     manager_report: perms.canViewExecutiveReport,
   };
@@ -736,9 +769,11 @@ export default function BranchOperationsApp() {
       ? 'warehouse'
       : currentUser.role === 'driver'
         ? 'driver'
-        : isManager
-          ? 'manager_report'
-          : 'sales';
+        : currentUser.role === 'accountant'
+          ? 'accounting'
+          : isManager
+            ? 'manager_report'
+            : 'sales';
 
   const activeTab: TabKey =
     selectedTab && allowedTabs[selectedTab] ? selectedTab : defaultTab;
@@ -794,6 +829,7 @@ export default function BranchOperationsApp() {
       customerPhone: normalizedPhone || rawPhone || null,
       deliveryAddress: payload.deliveryAddress,
       source: payload.source,
+      invoiceType: payload.invoiceType,
       zaloRawMessage: payload.zaloRawMessage ?? null,
       depositAmount: payload.depositAmount,
       depositPaymentMethod: payload.depositPaymentMethod,
@@ -984,6 +1020,9 @@ export default function BranchOperationsApp() {
       productId: payload.productId,
       sku: payload.sku,
       name: payload.name,
+      product_category: payload.product_category,
+      product_group: payload.product_group,
+      unit_label: payload.unit_label,
       size_label: payload.size_label,
       material: payload.material,
       surface: payload.surface,
@@ -1076,6 +1115,80 @@ export default function BranchOperationsApp() {
     await refreshAfterMutation(`Đã ghi nhận chi phí vận hành ${formatVnd(input.amount)}.`);
   };
 
+  const handleSaveMonthlyTargets = async (input: {
+    targetMonth: string;
+    branchTarget: number;
+    salesTargets: Array<{ sales_id: string; target_amount: number }>;
+  }) => {
+    await upsertMonthlySalesTargetsRpc({
+      branchId: currentUser.branch_id,
+      actorId: currentUser.id,
+      targetMonth: input.targetMonth,
+      branchTarget: input.branchTarget,
+      salesTargets: input.salesTargets,
+    });
+    await refreshAfterMutation(`Đã lưu chỉ tiêu doanh số tháng ${input.targetMonth}.`);
+  };
+
+  const handleSaveCustomer = async (input: SaveStoreFormPayload) => {
+    const saved = await saveBranchCustomer({
+      branchId: currentUser.branch_id,
+      ...input,
+    });
+    await refreshAfterMutation(
+      input.customerId
+        ? `Đã cập nhật cửa hàng "${saved.name}".`
+        : `Đã thêm cửa hàng mới "${saved.name}".`
+    );
+  };
+
+  const handleDeleteCustomer = async (customerId: string) => {
+    const target = customers.find((c) => c.id === customerId);
+    const outcome = await deleteBranchCustomerRpc(customerId, currentUser.id);
+    await refreshAfterMutation(
+      outcome === 'archived'
+        ? `Cửa hàng "${target?.name || ''}" đã chuyển sang Ngừng giao dịch.`
+        : `Đã xóa cửa hàng "${target?.name || ''}".`
+    );
+    return outcome;
+  };
+
+  const handleSaveTaxRecord = async (input: SaveTaxFormPayload) => {
+    const saved = await saveTaxRecord({
+      branchId: currentUser.branch_id,
+      actorId: currentUser.id,
+      ...input,
+    });
+    await refreshAfterMutation(`Đã lưu tờ khai thuế kỳ ${saved.period_key}.`);
+  };
+
+  const handleDeleteTaxRecord = async (taxId: string) => {
+    await deleteTaxRecord(currentUser.branch_id, taxId);
+    await refreshAfterMutation('Đã xóa hồ sơ thuế.');
+  };
+
+  const handleCreateExpenseRequest = async (input: CreateExpenseRequestPayload) => {
+    await createExpenseRequest({
+      branchId: currentUser.branch_id,
+      actorId: currentUser.id,
+      ...input,
+    });
+    await refreshAfterMutation('Đã gửi yêu cầu chi tới Kế toán xét duyệt.');
+  };
+
+  const handleReviewExpenseRequest = async (
+    requestId: string,
+    approved: boolean,
+    reviewNote?: string
+  ) => {
+    await reviewExpenseRequestRpc(requestId, currentUser.id, approved, reviewNote);
+    await refreshAfterMutation(
+      approved
+        ? 'Đã duyệt chi và ghi nhận vào Chi phí vận hành & Dòng tiền.'
+        : 'Đã từ chối yêu cầu đề nghị chi.'
+    );
+  };
+
   const handleUpdateStaff = async (staffId: string, patch: StaffProfilePatch) => {
     await updateStaffProfile(staffId, patch);
     await refreshAfterMutation('Đã cập nhật hồ sơ nhân sự chi nhánh.');
@@ -1142,12 +1255,14 @@ export default function BranchOperationsApp() {
     setQrLabelTarget({ product, lot });
   };
 
+  const pendingExpenseCount = expenseRequests.filter((r) => r.status === 'pending').length;
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC]">
       <header className="no-print bg-white border-b border-slate-200 sticky top-0 z-40">
         <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="p-2 bg-slate-900 rounded-lg text-white shrink-0">
+            <div className="p-2 bg-[#31C3E3] rounded-lg text-slate-950 shrink-0">
               <Layers className="w-5 h-5" aria-hidden="true" />
             </div>
             <div className="min-w-0">
@@ -1197,6 +1312,17 @@ export default function BranchOperationsApp() {
               <span className="hidden lg:inline">Làm mới</span>
             </button>
 
+            {perms.canCreateExpenseRequest && (
+              <button
+                type="button"
+                onClick={() => setExpenseRequestModalOpen(true)}
+                className="hidden sm:inline-flex min-h-[44px] px-3 rounded-lg border border-[#99E2F3] bg-[#ECFBFE] hover:bg-[#D4F4FC] text-xs font-semibold text-[#0C4A6E] items-center gap-1.5 cursor-pointer"
+              >
+                <ReceiptText className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Đề nghị chi</span>
+              </button>
+            )}
+
             {canUseQrScanner && (
               <button
                 type="button"
@@ -1235,7 +1361,7 @@ export default function BranchOperationsApp() {
               onClick={() => openTab('sales')}
               className={`min-h-[44px] px-4 py-2 text-xs font-semibold flex items-center gap-2 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'sales'
-                  ? 'border-slate-900 text-slate-900'
+                  ? 'border-[#31C3E3] text-[#0E7490]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
@@ -1250,7 +1376,7 @@ export default function BranchOperationsApp() {
               onClick={() => openTab('debt')}
               className={`min-h-[44px] px-4 py-2 text-xs font-semibold flex items-center gap-2 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'debt'
-                  ? 'border-slate-900 text-slate-900'
+                  ? 'border-[#31C3E3] text-[#0E7490]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
@@ -1265,12 +1391,12 @@ export default function BranchOperationsApp() {
               onClick={() => openTab('warehouse')}
               className={`min-h-[44px] px-4 py-2 text-xs font-semibold flex items-center gap-2 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'warehouse'
-                  ? 'border-slate-900 text-slate-900'
+                  ? 'border-[#31C3E3] text-[#0E7490]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               <Warehouse className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>Kho & Lô màu</span>
+              <span>{perms.canWarehouseExportImport ? 'Kho & Lô màu' : 'Tồn kho & Danh mục'}</span>
             </button>
           )}
 
@@ -1280,12 +1406,29 @@ export default function BranchOperationsApp() {
               onClick={() => openTab('driver')}
               className={`min-h-[44px] px-4 py-2 text-xs font-semibold flex items-center gap-2 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'driver'
-                  ? 'border-slate-900 text-slate-900'
+                  ? 'border-[#31C3E3] text-[#0E7490]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               <Truck className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>Giao hàng & Ảnh POD</span>
+            </button>
+          )}
+
+          {allowedTabs.accounting && (
+            <button
+              type="button"
+              onClick={() => openTab('accounting')}
+              className={`min-h-[44px] px-4 py-2 text-xs font-semibold flex items-center gap-2 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+                activeTab === 'accounting'
+                  ? 'border-[#31C3E3] text-[#0E7490]'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Calculator className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>
+                Kế toán & Cửa hàng{pendingExpenseCount > 0 ? ` (${pendingExpenseCount})` : ''}
+              </span>
             </button>
           )}
 
@@ -1295,7 +1438,7 @@ export default function BranchOperationsApp() {
               onClick={() => openTab('staff')}
               className={`min-h-[44px] px-4 py-2 text-xs font-semibold flex items-center gap-2 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'staff'
-                  ? 'border-slate-900 text-slate-900'
+                  ? 'border-[#31C3E3] text-[#0E7490]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
@@ -1310,7 +1453,7 @@ export default function BranchOperationsApp() {
               onClick={() => openTab('manager_report')}
               className={`min-h-[44px] px-4 py-2 text-xs font-semibold flex items-center gap-2 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'manager_report'
-                  ? 'border-slate-900 text-slate-900'
+                  ? 'border-[#31C3E3] text-[#0E7490]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
@@ -1357,9 +1500,14 @@ export default function BranchOperationsApp() {
             adjustmentRequests={adjustmentRequests}
             onCreateOrder={handleCreateOrder}
             onCreateAdjustmentRequest={handleCreateAdjustmentRequest}
+            onReviewAdjustmentRequest={
+              perms.canApproveReturnsAndBreakage ? handleReviewAdjustmentRequest : undefined
+            }
             onAddExtraToOrder={handleAddExtraToOrder}
-            onRecordBreakage={isManager ? handleRecordBreakage : undefined}
-            onProcessReturn80={isManager ? handleProcessReturn80 : undefined}
+            onRecordBreakage={perms.canApproveReturnsAndBreakage ? handleRecordBreakage : undefined}
+            onProcessReturn80={
+              perms.canApproveReturnsAndBreakage ? handleProcessReturn80 : undefined
+            }
             onOpenPrintSheet={(ord) => setPrintOrder(ord)}
             onOpenQrScanner={() => setQrScannerOpen(true)}
             onOpenImportModal={() => openImportForMode('customers')}
@@ -1387,6 +1535,7 @@ export default function BranchOperationsApp() {
             drivers={drivers}
             activeDriverLoads={activeDriverLoads}
             canImportCatalog={perms.canImportCatalog}
+            readOnlyInventory={!perms.canWarehouseExportImport}
             onConfirmExport={handleWarehouseExport}
             onImportStock={handleImportStock}
             onStocktakeAdjust={handleStocktakeAdjust}
@@ -1411,6 +1560,23 @@ export default function BranchOperationsApp() {
           />
         )}
 
+        {activeTab === 'accounting' && allowedTabs.accounting && (
+          <AccountantWorkspace
+            staffList={staffList}
+            customers={customers}
+            orders={orders}
+            taxRecords={taxRecords}
+            expenseRequests={expenseRequests}
+            canManageStoresAndTax={perms.canManageStoresAndTax}
+            onReviewExpenseRequest={handleReviewExpenseRequest}
+            onSaveCustomer={handleSaveCustomer}
+            onDeleteCustomer={handleDeleteCustomer}
+            onOpenImportCustomers={() => openImportForMode('customers')}
+            onSaveTaxRecord={handleSaveTaxRecord}
+            onDeleteTaxRecord={handleDeleteTaxRecord}
+          />
+        )}
+
         {activeTab === 'staff' && allowedTabs.staff && (
           <StaffWorkspace
             staffList={staffList}
@@ -1425,8 +1591,10 @@ export default function BranchOperationsApp() {
 
         {activeTab === 'manager_report' && allowedTabs.manager_report && (
           <ManagerReportWorkspace
+            branch={branch}
             staffList={staffList}
             products={products}
+            lots={lots}
             orders={orders}
             expenses={expenses}
             returns={returns}
@@ -1434,8 +1602,10 @@ export default function BranchOperationsApp() {
             auditLogs={auditLogs}
             customers={customers}
             adjustmentRequests={adjustmentRequests}
+            monthlySalesTargets={monthlySalesTargets}
             onReviewAdjustmentRequest={handleReviewAdjustmentRequest}
             onRecordExpense={handleRecordExpense}
+            onSaveMonthlyTargets={handleSaveMonthlyTargets}
             onOpenDebtTab={() => openTab('debt')}
           />
         )}
@@ -1456,10 +1626,22 @@ export default function BranchOperationsApp() {
           >
             <button
               type="button"
+              onClick={() => openTab('accounting')}
+              className={`w-full min-h-[44px] px-3.5 rounded-lg text-sm font-semibold flex items-center gap-3 cursor-pointer ${
+                activeTab === 'accounting'
+                  ? 'bg-[#31C3E3] text-slate-950'
+                  : 'text-slate-800 hover:bg-slate-100'
+              }`}
+            >
+              <Calculator className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Kế toán & Cửa hàng</span>
+            </button>
+            <button
+              type="button"
               onClick={() => openTab('driver')}
               className={`w-full min-h-[44px] px-3.5 rounded-lg text-sm font-semibold flex items-center gap-3 cursor-pointer ${
                 activeTab === 'driver'
-                  ? 'bg-slate-900 text-white'
+                  ? 'bg-[#31C3E3] text-slate-950'
                   : 'text-slate-800 hover:bg-slate-100'
               }`}
             >
@@ -1471,12 +1653,23 @@ export default function BranchOperationsApp() {
               onClick={() => openTab('staff')}
               className={`w-full min-h-[44px] px-3.5 rounded-lg text-sm font-semibold flex items-center gap-3 cursor-pointer ${
                 activeTab === 'staff'
-                  ? 'bg-slate-900 text-white'
+                  ? 'bg-[#31C3E3] text-slate-950'
                   : 'text-slate-800 hover:bg-slate-100'
               }`}
             >
               <Users className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>Nhân sự</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMoreOpen(false);
+                setExpenseRequestModalOpen(true);
+              }}
+              className="w-full min-h-[44px] px-3.5 rounded-lg text-sm font-semibold text-slate-800 hover:bg-slate-100 flex items-center gap-3 cursor-pointer"
+            >
+              <ReceiptText className="w-4 h-4 shrink-0 text-[#0E7490]" aria-hidden="true" />
+              <span>Đề nghị chi</span>
             </button>
             <button
               type="button"
@@ -1512,7 +1705,7 @@ export default function BranchOperationsApp() {
               type="button"
               onClick={() => openTab('sales')}
               className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-                activeTab === 'sales' ? 'text-slate-900 bg-slate-100' : 'text-slate-500'
+                activeTab === 'sales' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
               }`}
             >
               <ShoppingCart className="w-5 h-5 shrink-0" aria-hidden="true" />
@@ -1522,7 +1715,7 @@ export default function BranchOperationsApp() {
               type="button"
               onClick={() => openTab('debt')}
               className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-                activeTab === 'debt' ? 'text-slate-900 bg-slate-100' : 'text-slate-500'
+                activeTab === 'debt' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
               }`}
             >
               <Wallet className="w-5 h-5 shrink-0" aria-hidden="true" />
@@ -1532,7 +1725,7 @@ export default function BranchOperationsApp() {
               type="button"
               onClick={() => openTab('warehouse')}
               className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-                activeTab === 'warehouse' ? 'text-slate-900 bg-slate-100' : 'text-slate-500'
+                activeTab === 'warehouse' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
               }`}
             >
               <Warehouse className="w-5 h-5 shrink-0" aria-hidden="true" />
@@ -1543,7 +1736,7 @@ export default function BranchOperationsApp() {
               onClick={() => openTab('manager_report')}
               className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
                 activeTab === 'manager_report'
-                  ? 'text-slate-900 bg-slate-100'
+                  ? 'text-[#0E7490] bg-[#ECFBFE]'
                   : 'text-slate-500'
               }`}
             >
@@ -1555,8 +1748,11 @@ export default function BranchOperationsApp() {
               aria-expanded={mobileMoreOpen}
               onClick={() => setMobileMoreOpen((prev) => !prev)}
               className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-                mobileMoreOpen || activeTab === 'driver' || activeTab === 'staff'
-                  ? 'text-slate-900 bg-slate-100'
+                mobileMoreOpen ||
+                activeTab === 'driver' ||
+                activeTab === 'staff' ||
+                activeTab === 'accounting'
+                  ? 'text-[#0E7490] bg-[#ECFBFE]'
                   : 'text-slate-500'
               }`}
             >
@@ -1567,22 +1763,75 @@ export default function BranchOperationsApp() {
         )}
 
         {currentUser.role === 'sales' && (
-          <div className="grid grid-cols-3">
+          <div className="grid grid-cols-5">
             <button
               type="button"
               onClick={() => openTab('sales')}
-              className={`min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-                activeTab === 'sales' ? 'text-slate-900 bg-slate-100' : 'text-slate-500'
+              className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+                activeTab === 'sales' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
               }`}
             >
               <ShoppingCart className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <span>Đơn hàng</span>
+              <span className="truncate max-w-full">Đơn hàng</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openTab('debt')}
+              className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+                activeTab === 'debt' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
+              }`}
+            >
+              <Wallet className="w-5 h-5 shrink-0" aria-hidden="true" />
+              <span className="truncate max-w-full">Công nợ</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openTab('warehouse')}
+              className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+                activeTab === 'warehouse' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
+              }`}
+            >
+              <Warehouse className="w-5 h-5 shrink-0" aria-hidden="true" />
+              <span className="truncate max-w-full">Tồn kho</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openTab('driver')}
+              className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+                activeTab === 'driver' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
+              }`}
+            >
+              <Truck className="w-5 h-5 shrink-0" aria-hidden="true" />
+              <span className="truncate max-w-full">Giao POD</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setExpenseRequestModalOpen(true)}
+              className="min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-700 cursor-pointer"
+            >
+              <ReceiptText className="w-5 h-5 shrink-0 text-[#0E7490]" aria-hidden="true" />
+              <span className="truncate max-w-full">Đề nghị chi</span>
+            </button>
+          </div>
+        )}
+
+        {currentUser.role === 'accountant' && (
+          <div className="grid grid-cols-3">
+            <button
+              type="button"
+              onClick={() => openTab('accounting')}
+              className={`min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+                activeTab === 'accounting' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
+              }`}
+            >
+              <Calculator className="w-5 h-5 shrink-0" aria-hidden="true" />
+              <span>Kế toán</span>
             </button>
             <button
               type="button"
               onClick={() => openTab('debt')}
               className={`min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-                activeTab === 'debt' ? 'text-slate-900 bg-slate-100' : 'text-slate-500'
+                activeTab === 'debt' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
               }`}
             >
               <Wallet className="w-5 h-5 shrink-0" aria-hidden="true" />
@@ -1590,22 +1839,22 @@ export default function BranchOperationsApp() {
             </button>
             <button
               type="button"
-              onClick={() => setQrScannerOpen(true)}
+              onClick={() => setExpenseRequestModalOpen(true)}
               className="min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-700 cursor-pointer"
             >
-              <QrCode className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <span>Quét QR</span>
+              <ReceiptText className="w-5 h-5 shrink-0 text-[#0E7490]" aria-hidden="true" />
+              <span>Đề nghị chi</span>
             </button>
           </div>
         )}
 
         {currentUser.role === 'warehouse' && (
-          <div className="grid grid-cols-2">
+          <div className="grid grid-cols-3">
             <button
               type="button"
               onClick={() => openTab('warehouse')}
               className={`min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-                activeTab === 'warehouse' ? 'text-slate-900 bg-slate-100' : 'text-slate-500'
+                activeTab === 'warehouse' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
               }`}
             >
               <Warehouse className="w-5 h-5 shrink-0" aria-hidden="true" />
@@ -1619,18 +1868,34 @@ export default function BranchOperationsApp() {
               <QrCode className="w-5 h-5 shrink-0" aria-hidden="true" />
               <span>Quét QR</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setExpenseRequestModalOpen(true)}
+              className="min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-700 cursor-pointer"
+            >
+              <ReceiptText className="w-5 h-5 shrink-0 text-[#0E7490]" aria-hidden="true" />
+              <span>Đề nghị chi</span>
+            </button>
           </div>
         )}
 
         {currentUser.role === 'driver' && (
-          <div className="grid grid-cols-1">
+          <div className="grid grid-cols-2">
             <button
               type="button"
               onClick={() => openTab('driver')}
-              className="min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-900 bg-slate-100 cursor-pointer"
+              className="min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-[#0E7490] bg-[#ECFBFE] cursor-pointer"
             >
               <Truck className="w-5 h-5 shrink-0" aria-hidden="true" />
               <span>Giao hàng POD</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setExpenseRequestModalOpen(true)}
+              className="min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-700 cursor-pointer"
+            >
+              <ReceiptText className="w-5 h-5 shrink-0 text-[#0E7490]" aria-hidden="true" />
+              <span>Đề nghị chi</span>
             </button>
           </div>
         )}
@@ -1657,7 +1922,16 @@ export default function BranchOperationsApp() {
         branch={branch}
         products={products}
         lots={lots}
+        customers={customers}
         onClose={() => setPrintOrder(null)}
+      />
+
+      <ExpenseRequestModal
+        isOpen={expenseRequestModalOpen}
+        onClose={() => setExpenseRequestModalOpen(false)}
+        currentUser={currentUser}
+        expenseRequests={expenseRequests}
+        onCreateExpenseRequest={handleCreateExpenseRequest}
       />
 
       <QrLabelModal

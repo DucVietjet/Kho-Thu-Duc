@@ -10,8 +10,11 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 -- 1. ENUMS
 -- ============================================================================
 DO $$ BEGIN
-  CREATE TYPE user_role AS ENUM ('branch_manager', 'sales', 'warehouse', 'driver', 'pending');
+  CREATE TYPE user_role AS ENUM ('branch_manager', 'accountant', 'sales', 'warehouse', 'driver', 'pending');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+-- Đảm bảo enum user_role trên DB cũ được bổ sung 'accountant' (chạy top-level, ngoài DO $$)
+ALTER TYPE user_role ADD VALUE IF NOT EXISTS 'accountant';
 
 DO $$ BEGIN
   CREATE TYPE order_status AS ENUM ('draft_ai', 'pending_warehouse', 'dispatched', 'in_transit', 'delivered', 'cancelled');
@@ -184,6 +187,9 @@ CREATE TABLE IF NOT EXISTS products (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   sku TEXT UNIQUE NOT NULL,
   name TEXT NOT NULL,
+  product_category TEXT NOT NULL DEFAULT 'architectural_tile' CHECK (product_category IN ('architectural_tile', 'sanitary_ware')),
+  product_group TEXT NOT NULL DEFAULT 'I',
+  unit_label TEXT NOT NULL DEFAULT 'Thùng',
   size_label TEXT NOT NULL, -- VD: '30x60', '60x60', '80x80'
   material TEXT DEFAULT 'Porcelain',
   surface TEXT DEFAULT 'Bóng kiếng',
@@ -197,6 +203,10 @@ CREATE TABLE IF NOT EXISTS products (
   is_active BOOLEAN DEFAULT true,
   created_at TIMESTAMPTZ DEFAULT now()
 );
+
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS product_category TEXT NOT NULL DEFAULT 'architectural_tile';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS product_group TEXT NOT NULL DEFAULT 'I';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS unit_label TEXT NOT NULL DEFAULT 'Thùng';
 
 CREATE TABLE IF NOT EXISTS product_costs (
   product_id UUID PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
@@ -250,15 +260,21 @@ CREATE TABLE IF NOT EXISTS customers (
   name TEXT NOT NULL,
   phone TEXT NOT NULL,
   address TEXT,
-  customer_type customer_type NOT NULL DEFAULT 'homeowner',
+  tax_code TEXT,
+  contact_name TEXT,
+  customer_type customer_type NOT NULL DEFAULT 'contractor',
   assigned_sales_id UUID REFERENCES user_profiles(id),
   debt_balance NUMERIC(15, 2) NOT NULL DEFAULT 0,
   external_ref_id TEXT,
+  is_active BOOLEAN DEFAULT true,
   created_at TIMESTAMPTZ DEFAULT now(),
   UNIQUE (branch_id, phone)
 );
 
 ALTER TABLE public.customers ADD COLUMN IF NOT EXISTS assigned_sales_id UUID REFERENCES user_profiles(id);
+ALTER TABLE public.customers ADD COLUMN IF NOT EXISTS tax_code TEXT;
+ALTER TABLE public.customers ADD COLUMN IF NOT EXISTS contact_name TEXT;
+ALTER TABLE public.customers ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT true;
 
 DO $$
 BEGIN
@@ -291,6 +307,7 @@ CREATE TABLE IF NOT EXISTS orders (
   driver_id UUID REFERENCES user_profiles(id),
   status order_status NOT NULL DEFAULT 'pending_warehouse',
   source TEXT NOT NULL DEFAULT 'manual', -- 'manual' | 'zalo_ai'
+  invoice_type TEXT NOT NULL DEFAULT 'store' CHECK (invoice_type IN ('store', 'consumer')),
   zalo_raw_message TEXT,
   total_amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
   deposit_amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
@@ -307,6 +324,7 @@ CREATE TABLE IF NOT EXISTS orders (
 
 ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMPTZ;
 ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS picked_up_at TIMESTAMPTZ;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS invoice_type TEXT NOT NULL DEFAULT 'store';
 
 CREATE TABLE IF NOT EXISTS order_items (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -422,6 +440,67 @@ CREATE TABLE IF NOT EXISTS adjustment_requests (
 );
 
 -- ============================================================================
+-- 12B. CHỈ TIÊU DOANH SỐ THEO TỪNG THÁNG (Trưởng CN thiết lập cho Chi nhánh & NVKD)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS monthly_sales_targets (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  branch_id UUID NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  target_month TEXT NOT NULL CHECK (target_month ~ '^\d{4}-\d{2}$'), -- 'YYYY-MM'
+  sales_id UUID REFERENCES user_profiles(id) ON DELETE CASCADE,      -- NULL = Chỉ tiêu chi nhánh
+  target_amount NUMERIC(15, 2) NOT NULL DEFAULT 0 CHECK (target_amount >= 0),
+  updated_by UUID REFERENCES user_profiles(id),
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_monthly_sales_targets_unique
+  ON public.monthly_sales_targets (branch_id, target_month, COALESCE(sales_id, '00000000-0000-0000-0000-000000000000'::uuid));
+
+-- ============================================================================
+-- 12C. QUẢN LÝ THUẾ CHI NHÁNH (Kế toán & Trưởng CN)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS tax_records (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  branch_id UUID NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  period_key TEXT NOT NULL, -- VD: '2026-12' hoặc '2026-Q4'
+  tax_type TEXT NOT NULL DEFAULT 'vat_out' CHECK (tax_type IN ('vat_out', 'vat_in', 'cit', 'license', 'other')),
+  tax_rate NUMERIC(5, 2) NOT NULL DEFAULT 8 CHECK (tax_rate >= 0),
+  taxable_amount NUMERIC(15, 2) NOT NULL DEFAULT 0 CHECK (taxable_amount >= 0),
+  tax_amount NUMERIC(15, 2) NOT NULL DEFAULT 0 CHECK (tax_amount >= 0),
+  status TEXT NOT NULL DEFAULT 'declared' CHECK (status IN ('draft', 'declared', 'paid')),
+  reference_code TEXT,
+  note TEXT,
+  due_date DATE,
+  paid_at DATE,
+  created_by UUID REFERENCES user_profiles(id),
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tax_records_branch_period ON public.tax_records(branch_id, period_key DESC);
+
+-- ============================================================================
+-- 12D. ĐỀ NGHỊ CHI TỪ NHÂN SỰ (Nhân sự tạo -> Kế toán / Trưởng CN duyệt chi)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS expense_requests (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  branch_id UUID NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  expense_type TEXT NOT NULL CHECK (expense_type IN ('breakage', 'delivery_fuel', 'loading_labor', 'utilities', 'commission', 'other')),
+  amount NUMERIC(15, 2) NOT NULL CHECK (amount > 0),
+  payment_method TEXT NOT NULL DEFAULT 'cash' CHECK (payment_method IN ('cash', 'bank_transfer')),
+  expense_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  description TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+  requested_by UUID REFERENCES user_profiles(id),
+  reviewed_by UUID REFERENCES user_profiles(id),
+  review_note TEXT,
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_expense_requests_branch_status ON public.expense_requests(branch_id, status, created_at DESC);
+
+-- ============================================================================
 -- 13. DÒNG TIỀN CHI NHÁNH (Cashflow Ledger)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS cashflow_transactions (
@@ -517,6 +596,7 @@ CREATE TRIGGER trg_guard_customer_debt_balance
 -- ============================================================================
 
 -- A. Tạo đơn hàng mới + giữ tồn kho (qty_reserved) + ghi nhận cọc + tự liên kết khách hàng
+DROP FUNCTION IF EXISTS public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID);
 CREATE OR REPLACE FUNCTION public.create_branch_order(
   p_branch_id UUID,
   p_sales_id UUID,
@@ -530,7 +610,8 @@ CREATE OR REPLACE FUNCTION public.create_branch_order(
   p_deposit_payment_method TEXT DEFAULT 'bank_transfer',
   p_notes TEXT DEFAULT NULL,
   p_items JSONB DEFAULT '[]'::JSONB,
-  p_actor_id UUID DEFAULT NULL
+  p_actor_id UUID DEFAULT NULL,
+  p_invoice_type TEXT DEFAULT 'store'
 )
 RETURNS JSONB AS $$
 DECLARE
@@ -539,7 +620,8 @@ DECLARE
   v_sales_profile RECORD;
   v_customer RECORD;
   v_customer_id UUID;
-  v_customer_type customer_type := 'homeowner';
+  v_customer_type customer_type := 'contractor';
+  v_invoice_type TEXT;
   v_customer_name TEXT;
   v_customer_phone TEXT;
   v_delivery_address TEXT;
@@ -638,9 +720,10 @@ BEGIN
   END IF;
 
   IF v_customer_name IS NULL THEN
-    RAISE EXCEPTION 'Vui lòng nhập tên khách hàng';
+    RAISE EXCEPTION 'Vui lòng nhập tên cửa hàng / khách hàng';
   END IF;
 
+  v_invoice_type := CASE WHEN TRIM(COALESCE(p_invoice_type, '')) = 'consumer' THEN 'consumer' ELSE 'store' END;
   v_order_code := 'DH-' || to_char(now(), 'YYMM') || '-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 6));
 
   INSERT INTO public.orders (
@@ -653,6 +736,7 @@ BEGIN
     sales_id,
     status,
     source,
+    invoice_type,
     zalo_raw_message,
     total_amount,
     deposit_amount,
@@ -670,6 +754,7 @@ BEGIN
     v_sales_profile.id,
     'pending_warehouse',
     CASE WHEN p_source IN ('manual', 'zalo_ai') THEN p_source ELSE 'manual' END,
+    v_invoice_type,
     p_zalo_raw_message,
     0,
     0,
@@ -724,7 +809,7 @@ BEGIN
     v_unit_price := COALESCE(
       NULLIF((v_item->>'unit_price')::NUMERIC, 0),
       CASE
-        WHEN v_customer_type IN ('contractor', 'designer', 'project') THEN v_product.contractor_price
+        WHEN v_invoice_type = 'store' OR v_customer_type IN ('contractor', 'designer', 'project') THEN v_product.contractor_price
         ELSE v_product.retail_price
       END
     );
@@ -755,8 +840,8 @@ BEGIN
   END IF;
 
   v_deposit_method := COALESCE(NULLIF(TRIM(COALESCE(p_deposit_payment_method, '')), ''), 'bank_transfer');
-  IF v_deposit_method NOT IN ('cash', 'bank_transfer', 'card') THEN
-    RAISE EXCEPTION 'Phương thức thanh toán tiền cọc không hợp lệ';
+  IF v_deposit_method NOT IN ('cash', 'bank_transfer') THEN
+    RAISE EXCEPTION 'Hình thức nhận cọc chỉ hỗ trợ Tiền mặt hoặc Chuyển khoản';
   END IF;
 
   UPDATE public.orders
@@ -858,7 +943,7 @@ BEGIN
   FROM public.user_profiles
   WHERE id = p_driver_id
     AND branch_id = v_order.branch_id
-    AND role IN ('driver', 'branch_manager')
+    AND role::text IN ('driver', 'sales', 'branch_manager')
     AND is_active = true;
 
   IF NOT FOUND THEN
@@ -950,7 +1035,7 @@ BEGIN
 
   SELECT * INTO v_driver
   FROM public.user_profiles
-  WHERE id = p_driver_id AND role IN ('driver', 'branch_manager') AND is_active = true;
+  WHERE id = p_driver_id AND role::text IN ('driver', 'sales', 'branch_manager') AND is_active = true;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Tài khoản người giao hàng không hợp lệ hoặc đã bị khóa';
@@ -966,7 +1051,7 @@ BEGIN
   END IF;
 
   IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id
-     OR (v_driver.role <> 'branch_manager' AND v_order.driver_id IS DISTINCT FROM p_driver_id) THEN
+     OR (v_driver.role::text NOT IN ('branch_manager', 'sales') AND v_order.driver_id IS DISTINCT FROM p_driver_id) THEN
     RAISE EXCEPTION 'Đơn hàng không được giao cho tài xế này';
   END IF;
 
@@ -1024,7 +1109,7 @@ BEGIN
 
   SELECT * INTO v_driver
   FROM public.user_profiles
-  WHERE id = p_driver_id AND role IN ('driver', 'branch_manager') AND is_active = true;
+  WHERE id = p_driver_id AND role::text IN ('driver', 'sales', 'branch_manager') AND is_active = true;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Tài khoản người giao hàng không hợp lệ hoặc đã bị khóa';
@@ -1040,8 +1125,8 @@ BEGIN
   END IF;
 
   IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id
-     OR (v_driver.role <> 'branch_manager' AND v_order.driver_id IS DISTINCT FROM p_driver_id) THEN
-    RAISE EXCEPTION 'Bạn không phải tài xế phụ trách đơn hàng này';
+     OR (v_driver.role::text NOT IN ('branch_manager', 'sales') AND v_order.driver_id IS DISTINCT FROM p_driver_id) THEN
+    RAISE EXCEPTION 'Bạn không phải người phụ trách giao đơn hàng này';
   END IF;
 
   IF v_order.status::text <> 'in_transit' THEN
@@ -1186,10 +1271,10 @@ BEGIN
 
   SELECT * INTO v_manager
   FROM public.user_profiles
-  WHERE id = p_manager_id AND role = 'branch_manager' AND is_active = true;
+  WHERE id = p_manager_id AND role::text IN ('branch_manager', 'sales') AND is_active = true;
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới có quyền duyệt phiếu điều chỉnh';
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh hoặc NVKD mới có quyền duyệt phiếu hoàn/vỡ';
   END IF;
 
   SELECT * INTO v_req
@@ -1459,10 +1544,10 @@ BEGIN
 
   SELECT * INTO v_actor
   FROM public.user_profiles
-  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true AND branch_id = p_branch_id;
+  WHERE id = p_actor_id AND role::text IN ('branch_manager', 'sales') AND is_active = true AND branch_id = p_branch_id;
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới có quyền xử lý bể vỡ trực tiếp';
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh hoặc NVKD mới có quyền duyệt xử lý bể vỡ';
   END IF;
 
   IF p_qty_boxes IS NULL OR p_qty_boxes <= 0 THEN
@@ -1548,10 +1633,10 @@ BEGIN
 
   SELECT * INTO v_actor
   FROM public.user_profiles
-  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true AND branch_id = p_branch_id;
+  WHERE id = p_actor_id AND role::text IN ('branch_manager', 'sales') AND is_active = true AND branch_id = p_branch_id;
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới có quyền xử lý hoàn hàng trực tiếp';
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh hoặc NVKD mới có quyền duyệt hoàn hàng 80%%';
   END IF;
 
   IF p_qty_boxes IS NULL OR p_qty_boxes <= 0 THEN
@@ -1895,10 +1980,10 @@ BEGIN
 
   SELECT * INTO v_actor
   FROM public.user_profiles
-  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true AND branch_id = p_branch_id;
+  WHERE id = p_actor_id AND role::text IN ('branch_manager', 'accountant') AND is_active = true AND branch_id = p_branch_id;
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới được nhập chi phí vận hành';
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh hoặc Kế toán mới được nhập chi phí vận hành';
   END IF;
 
   IF p_expense_type NOT IN ('breakage', 'delivery_fuel', 'loading_labor', 'utilities', 'commission', 'other') THEN
@@ -2927,9 +3012,275 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
+-- N. Thiết lập chỉ tiêu doanh số từng tháng cho Chi nhánh & NVKD (Trưởng chi nhánh)
+CREATE OR REPLACE FUNCTION public.upsert_monthly_sales_targets(
+  p_branch_id UUID,
+  p_actor_id UUID,
+  p_target_month TEXT,
+  p_branch_target NUMERIC DEFAULT 0,
+  p_sales_targets JSONB DEFAULT '[]'::JSONB
+)
+RETURNS INTEGER AS $$
+DECLARE
+  v_actor RECORD;
+  v_item JSONB;
+  v_sales_id UUID;
+  v_amount NUMERIC(15, 2);
+  v_branch_amount NUMERIC(15, 2);
+  v_current_ym TEXT;
+  v_count INTEGER := 0;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người thiết lập chỉ tiêu';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true AND branch_id = p_branch_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới được đặt chỉ tiêu doanh số theo tháng';
+  END IF;
+
+  IF COALESCE(p_target_month, '') !~ '^\d{4}-\d{2}$' THEN
+    RAISE EXCEPTION 'Định dạng tháng chỉ tiêu phải là YYYY-MM';
+  END IF;
+
+  v_branch_amount := GREATEST(0, COALESCE(p_branch_target, 0));
+  v_current_ym := to_char(now() AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM');
+
+  DELETE FROM public.monthly_sales_targets
+  WHERE branch_id = p_branch_id
+    AND target_month = p_target_month
+    AND sales_id IS NULL;
+
+  INSERT INTO public.monthly_sales_targets (branch_id, target_month, sales_id, target_amount, updated_by, updated_at)
+  VALUES (p_branch_id, p_target_month, NULL, v_branch_amount, p_actor_id, now());
+
+  IF p_target_month = v_current_ym THEN
+    UPDATE public.branches
+    SET monthly_target = v_branch_amount
+    WHERE id = p_branch_id;
+  END IF;
+
+  IF p_sales_targets IS NOT NULL AND jsonb_typeof(p_sales_targets) = 'array' THEN
+    FOR v_item IN SELECT * FROM jsonb_array_elements(p_sales_targets)
+    LOOP
+      v_sales_id := (v_item->>'sales_id')::UUID;
+      v_amount := GREATEST(0, COALESCE((v_item->>'target_amount')::NUMERIC, 0));
+      IF v_sales_id IS NOT NULL THEN
+        DELETE FROM public.monthly_sales_targets
+        WHERE branch_id = p_branch_id
+          AND target_month = p_target_month
+          AND sales_id = v_sales_id;
+
+        INSERT INTO public.monthly_sales_targets (branch_id, target_month, sales_id, target_amount, updated_by, updated_at)
+        VALUES (p_branch_id, p_target_month, v_sales_id, v_amount, p_actor_id, now());
+
+        IF p_target_month = v_current_ym THEN
+          UPDATE public.user_profiles
+          SET monthly_sales_target = v_amount,
+              updated_at = now()
+          WHERE id = v_sales_id AND branch_id = p_branch_id;
+        END IF;
+
+        v_count := v_count + 1;
+      END IF;
+    END LOOP;
+  END IF;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, new_data, reason)
+  VALUES (
+    p_branch_id,
+    p_actor_id,
+    'UPSERT_MONTHLY_TARGETS',
+    'monthly_sales_targets',
+    jsonb_build_object('target_month', p_target_month, 'branch_target', v_branch_amount, 'sales_count', v_count),
+    'Cập nhật chỉ tiêu tháng ' || p_target_month || ' cho chi nhánh và NVKD'
+  );
+
+  RETURN v_count + 1;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- O. Kế toán / Trưởng CN duyệt hoặc từ chối Đề nghị chi của nhân sự
+CREATE OR REPLACE FUNCTION public.review_expense_request(
+  p_request_id UUID,
+  p_actor_id UUID,
+  p_approved BOOLEAN,
+  p_review_note TEXT DEFAULT NULL
+)
+RETURNS VOID AS $$
+DECLARE
+  v_actor RECORD;
+  v_req RECORD;
+  v_method TEXT;
+  v_expense_id UUID;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người duyệt chi';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id
+    AND role::text IN ('accountant', 'branch_manager')
+    AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Kế toán hoặc Trưởng chi nhánh mới được duyệt yêu cầu chi';
+  END IF;
+
+  SELECT * INTO v_req
+  FROM public.expense_requests
+  WHERE id = p_request_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy yêu cầu chi cần xử lý';
+  END IF;
+
+  IF v_req.branch_id IS DISTINCT FROM v_actor.branch_id THEN
+    RAISE EXCEPTION 'Yêu cầu chi không thuộc chi nhánh của bạn';
+  END IF;
+
+  IF v_req.status <> 'pending' THEN
+    RAISE EXCEPTION 'Yêu cầu chi này đã được xử lý trước đó';
+  END IF;
+
+  UPDATE public.expense_requests
+  SET status = CASE WHEN p_approved THEN 'approved' ELSE 'rejected' END,
+      reviewed_by = p_actor_id,
+      review_note = NULLIF(TRIM(COALESCE(p_review_note, '')), ''),
+      reviewed_at = now()
+  WHERE id = p_request_id;
+
+  IF p_approved THEN
+    v_method := CASE WHEN v_req.payment_method = 'bank_transfer' THEN 'bank_transfer' ELSE 'cash' END;
+
+    INSERT INTO public.branch_expenses (
+      branch_id, expense_type, amount, description, created_by, expense_date
+    )
+    VALUES (
+      v_req.branch_id,
+      v_req.expense_type,
+      v_req.amount,
+      '[Duyệt chi nhân sự] ' || v_req.description,
+      COALESCE(v_req.requested_by, p_actor_id),
+      v_req.expense_date
+    )
+    RETURNING id INTO v_expense_id;
+
+    INSERT INTO public.cashflow_transactions (
+      branch_id, direction, category, payment_method, amount, note, tx_date, created_by
+    )
+    VALUES (
+      v_req.branch_id,
+      'out',
+      'operating_expense',
+      v_method,
+      v_req.amount,
+      '[Chi đề xuất] ' || v_req.description,
+      v_req.expense_date,
+      p_actor_id
+    );
+  END IF;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    v_req.branch_id,
+    p_actor_id,
+    CASE WHEN p_approved THEN 'APPROVE_EXPENSE_REQUEST' ELSE 'REJECT_EXPENSE_REQUEST' END,
+    'expense_requests',
+    p_request_id,
+    jsonb_build_object('approved', p_approved, 'amount', v_req.amount, 'expense_id', v_expense_id),
+    COALESCE(NULLIF(TRIM(COALESCE(p_review_note, '')), ''), CASE WHEN p_approved THEN 'Duyệt chi yêu cầu nhân sự' ELSE 'Từ chối yêu cầu chi nhân sự' END)
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- P. Xóa hoặc ngừng giao dịch Cửa hàng (Kế toán & Trưởng CN)
+CREATE OR REPLACE FUNCTION public.delete_branch_customer(
+  p_customer_id UUID,
+  p_actor_id UUID
+)
+RETURNS TEXT AS $$
+DECLARE
+  v_actor RECORD;
+  v_cust RECORD;
+  v_has_history BOOLEAN := false;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người thao tác';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id
+    AND role::text IN ('accountant', 'branch_manager')
+    AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Kế toán hoặc Trưởng chi nhánh mới được xóa cửa hàng';
+  END IF;
+
+  SELECT * INTO v_cust
+  FROM public.customers
+  WHERE id = p_customer_id AND branch_id = v_actor.branch_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy cửa hàng cần xóa';
+  END IF;
+
+  IF COALESCE(v_cust.debt_balance, 0) > 0 THEN
+    RAISE EXCEPTION 'Cửa hàng "%" đang còn công nợ, không thể xóa.', v_cust.name;
+  END IF;
+
+  SELECT (
+    EXISTS (SELECT 1 FROM public.orders WHERE customer_id = p_customer_id)
+    OR EXISTS (SELECT 1 FROM public.cashflow_transactions WHERE customer_id = p_customer_id)
+  ) INTO v_has_history;
+
+  IF v_has_history THEN
+    UPDATE public.customers
+    SET is_active = false
+    WHERE id = p_customer_id;
+
+    INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+    VALUES (
+      v_actor.branch_id,
+      p_actor_id,
+      'ARCHIVE_CUSTOMER',
+      'customers',
+      p_customer_id,
+      jsonb_build_object('name', v_cust.name, 'is_active', false),
+      'Lưu trữ cửa hàng ' || v_cust.name || ' (đã có đơn hàng lịch sử)'
+    );
+
+    RETURN 'archived';
+  END IF;
+
+  DELETE FROM public.customers WHERE id = p_customer_id;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, old_data, reason)
+  VALUES (
+    v_actor.branch_id,
+    p_actor_id,
+    'DELETE_CUSTOMER',
+    'customers',
+    p_customer_id,
+    jsonb_build_object('name', v_cust.name, 'phone', v_cust.phone),
+    'Xóa cửa hàng ' || v_cust.name
+  );
+
+  RETURN 'deleted';
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
 -- Phân quyền EXECUTE cho RPCs
-REVOKE ALL ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID, TEXT) TO authenticated, service_role;
 
 REVOKE ALL ON FUNCTION public.confirm_warehouse_export(UUID, UUID, UUID) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.confirm_warehouse_export(UUID, UUID, UUID) TO authenticated, service_role;
@@ -2979,6 +3330,15 @@ GRANT EXECUTE ON FUNCTION public.delete_staff_invitation(UUID, UUID) TO authenti
 REVOKE ALL ON FUNCTION public.claim_my_staff_invitation() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.claim_my_staff_invitation() TO authenticated, service_role;
 
+REVOKE ALL ON FUNCTION public.upsert_monthly_sales_targets(UUID, UUID, TEXT, NUMERIC, JSONB) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.upsert_monthly_sales_targets(UUID, UUID, TEXT, NUMERIC, JSONB) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.review_expense_request(UUID, UUID, BOOLEAN, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.review_expense_request(UUID, UUID, BOOLEAN, TEXT) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.delete_branch_customer(UUID, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.delete_branch_customer(UUID, UUID) TO authenticated, service_role;
+
 -- ============================================================================
 -- 18. ROW LEVEL SECURITY (RLS) - MA TRẬN PHÂN QUYỀN TẠI TẦNG DATABASE
 -- ============================================================================
@@ -2996,6 +3356,9 @@ ALTER TABLE delivery_pods ENABLE ROW LEVEL SECURITY;
 ALTER TABLE branch_expenses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE return_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE adjustment_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE monthly_sales_targets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tax_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE expense_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cashflow_transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
 
@@ -3069,6 +3432,23 @@ DROP POLICY IF EXISTS "Warehouse reads branch adjustment_requests" ON adjustment
 
 DROP POLICY IF EXISTS "Manager reads branch audit_logs" ON audit_logs;
 DROP POLICY IF EXISTS "Active users insert own branch audit_logs" ON audit_logs;
+DROP POLICY IF EXISTS "Accountant & Manager manage branch customers" ON customers;
+DROP POLICY IF EXISTS "Accountant reads branch orders" ON orders;
+DROP POLICY IF EXISTS "Accountant reads branch order_items" ON order_items;
+DROP POLICY IF EXISTS "Sales reads branch orders" ON orders;
+DROP POLICY IF EXISTS "Sales reads branch order_items" ON order_items;
+DROP POLICY IF EXISTS "Sales manages branch PODs" ON delivery_pods;
+DROP POLICY IF EXISTS "Sales approves branch adjustment_requests" ON adjustment_requests;
+DROP POLICY IF EXISTS "Active users read branch monthly targets" ON monthly_sales_targets;
+DROP POLICY IF EXISTS "Manager manages monthly targets" ON monthly_sales_targets;
+DROP POLICY IF EXISTS "Accountant & Manager manage tax_records" ON tax_records;
+DROP POLICY IF EXISTS "Staff reads own expense_requests" ON expense_requests;
+DROP POLICY IF EXISTS "Staff creates pending expense_requests" ON expense_requests;
+DROP POLICY IF EXISTS "Accountant & Manager manage branch expense_requests" ON expense_requests;
+DROP POLICY IF EXISTS "Accountant reads branch expenses" ON branch_expenses;
+DROP POLICY IF EXISTS "Accountant reads branch cashflow" ON cashflow_transactions;
+DROP POLICY IF EXISTS "Accountant reads branch audit_logs" ON audit_logs;
+DROP POLICY IF EXISTS "Accountant reads branch return_records" ON return_records;
 
 -- 18.1 branches
 DROP POLICY IF EXISTS "Manager inserts branches" ON branches;
@@ -3158,8 +3538,8 @@ CREATE POLICY "Warehouse & Manager update tile_lots"
 -- 18.5 customers
 CREATE POLICY "Manager manages branch customers"
   ON customers FOR ALL TO authenticated
-  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
-  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+  USING (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id());
 
 CREATE POLICY "Sales reads branch customers"
   ON customers FOR SELECT TO authenticated
@@ -3193,12 +3573,11 @@ CREATE POLICY "Manager manages branch orders"
   USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
   WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
 
-CREATE POLICY "Sales reads own branch orders"
+CREATE POLICY "Sales reads branch orders"
   ON orders FOR SELECT TO authenticated
   USING (
-    public.current_user_role() = 'sales'
+    public.current_user_role()::text IN ('sales', 'accountant')
     AND branch_id = public.current_user_branch_id()
-    AND sales_id = auth.uid()
   );
 
 CREATE POLICY "Sales creates own branch orders"
@@ -3254,15 +3633,14 @@ CREATE POLICY "Manager manages branch order_items"
     )
   );
 
-CREATE POLICY "Sales reads own order_items"
+CREATE POLICY "Sales reads branch order_items"
   ON order_items FOR SELECT TO authenticated
   USING (
-    public.current_user_role() = 'sales'
+    public.current_user_role()::text IN ('sales', 'accountant')
     AND EXISTS (
       SELECT 1 FROM public.orders o
       WHERE o.id = order_items.order_id
         AND o.branch_id = public.current_user_branch_id()
-        AND o.sales_id = auth.uid()
     )
   );
 
@@ -3393,7 +3771,6 @@ CREATE POLICY "Sales reads own order PODs"
       SELECT 1 FROM public.orders o
       WHERE o.id = delivery_pods.order_id
         AND o.branch_id = public.current_user_branch_id()
-        AND o.sales_id = auth.uid()
     )
   );
 
@@ -3410,46 +3787,63 @@ CREATE POLICY "Warehouse reads branch PODs"
 -- 18.9 adjustment_requests
 CREATE POLICY "Manager manages branch adjustment_requests"
   ON adjustment_requests FOR ALL TO authenticated
-  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
-  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
-
-CREATE POLICY "Sales reads own branch adjustment_requests"
-  ON adjustment_requests FOR SELECT TO authenticated
-  USING (
-    public.current_user_role() = 'sales'
-    AND branch_id = public.current_user_branch_id()
-    AND (
-      requested_by = auth.uid()
-      OR EXISTS (
-        SELECT 1 FROM public.orders o
-        WHERE o.id = adjustment_requests.order_id AND o.sales_id = auth.uid()
-      )
-    )
-  );
-
-CREATE POLICY "Sales inserts pending adjustment_requests"
-  ON adjustment_requests FOR INSERT TO authenticated
-  WITH CHECK (
-    public.current_user_role() = 'sales'
-    AND branch_id = public.current_user_branch_id()
-    AND requested_by = auth.uid()
-    AND status = 'pending'
-  );
+  USING (public.current_user_role()::text IN ('branch_manager', 'sales') AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role()::text IN ('branch_manager', 'sales') AND branch_id = public.current_user_branch_id());
 
 CREATE POLICY "Warehouse reads branch adjustment_requests"
   ON adjustment_requests FOR SELECT TO authenticated
   USING (public.current_user_role() = 'warehouse' AND branch_id = public.current_user_branch_id());
 
--- 18.10 Bảo mật tài chính & audit: CHỈ Trưởng chi nhánh xem được Chi phí vận hành, Dòng tiền & Audit
-CREATE POLICY "Only Manager accesses branch_expenses"
-  ON branch_expenses FOR ALL TO authenticated
+-- 18.9b monthly_sales_targets, tax_records & expense_requests
+CREATE POLICY "Active users read branch monthly targets"
+  ON monthly_sales_targets FOR SELECT TO authenticated
+  USING (public.current_user_role()::text <> 'pending' AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Manager manages monthly targets"
+  ON monthly_sales_targets FOR ALL TO authenticated
   USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
   WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
 
+CREATE POLICY "Accountant & Manager manage tax_records"
+  ON tax_records FOR ALL TO authenticated
+  USING (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id());
+
+CREATE POLICY "Staff reads own expense_requests"
+  ON expense_requests FOR SELECT TO authenticated
+  USING (
+    public.current_user_role()::text <> 'pending'
+    AND branch_id = public.current_user_branch_id()
+    AND (
+      requested_by = auth.uid()
+      OR public.current_user_role()::text IN ('branch_manager', 'accountant')
+    )
+  );
+
+CREATE POLICY "Staff creates pending expense_requests"
+  ON expense_requests FOR INSERT TO authenticated
+  WITH CHECK (
+    public.current_user_role()::text <> 'pending'
+    AND branch_id = public.current_user_branch_id()
+    AND requested_by = auth.uid()
+    AND status = 'pending'
+  );
+
+CREATE POLICY "Accountant & Manager manage branch expense_requests"
+  ON expense_requests FOR UPDATE TO authenticated
+  USING (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id());
+
+-- 18.10 Bảo mật tài chính & audit: Trưởng chi nhánh & Kế toán truy cập Chi phí vận hành, Dòng tiền & Audit
+CREATE POLICY "Only Manager accesses branch_expenses"
+  ON branch_expenses FOR ALL TO authenticated
+  USING (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id());
+
 CREATE POLICY "Only Manager accesses cashflow"
   ON cashflow_transactions FOR ALL TO authenticated
-  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id())
-  WITH CHECK (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+  USING (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id())
+  WITH CHECK (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id());
 
 CREATE POLICY "Manager manages branch return_records"
   ON return_records FOR ALL TO authenticated
@@ -3458,11 +3852,11 @@ CREATE POLICY "Manager manages branch return_records"
 
 CREATE POLICY "Sales reads branch return_records"
   ON return_records FOR SELECT TO authenticated
-  USING (public.current_user_role() = 'sales' AND branch_id = public.current_user_branch_id());
+  USING (public.current_user_role()::text IN ('sales', 'accountant') AND branch_id = public.current_user_branch_id());
 
 CREATE POLICY "Manager reads branch audit_logs"
   ON audit_logs FOR SELECT TO authenticated
-  USING (public.current_user_role() = 'branch_manager' AND branch_id = public.current_user_branch_id());
+  USING (public.current_user_role()::text IN ('branch_manager', 'accountant') AND branch_id = public.current_user_branch_id());
 
 CREATE POLICY "Active users insert own branch audit_logs"
   ON audit_logs FOR INSERT TO authenticated
@@ -3494,14 +3888,14 @@ CREATE POLICY "Drivers and managers upload pod images"
   ON storage.objects FOR INSERT TO authenticated
   WITH CHECK (
     bucket_id = 'pod-images'
-    AND public.current_user_role() IN ('driver', 'branch_manager')
+    AND public.current_user_role()::text IN ('driver', 'sales', 'branch_manager')
   );
 
 CREATE POLICY "Active staff upload breakage images"
   ON storage.objects FOR INSERT TO authenticated
   WITH CHECK (
     bucket_id = 'breakage-images'
-    AND public.current_user_role() IN ('driver', 'sales', 'warehouse', 'branch_manager')
+    AND public.current_user_role()::text IN ('driver', 'sales', 'warehouse', 'accountant', 'branch_manager')
   );
 
 CREATE POLICY "Owners and managers update or delete branch images"

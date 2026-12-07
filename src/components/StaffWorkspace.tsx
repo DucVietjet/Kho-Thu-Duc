@@ -57,6 +57,7 @@ type DirectoryFilter = 'all' | AssignableRole | 'inactive';
 
 const ASSIGNABLE_ROLES: AssignableRole[] = [
   'sales',
+  'accountant',
   'warehouse',
   'driver',
   'branch_manager',
@@ -65,6 +66,7 @@ const ASSIGNABLE_ROLES: AssignableRole[] = [
 const FILTER_OPTIONS: { key: DirectoryFilter; label: string }[] = [
   { key: 'all', label: 'Tất cả' },
   { key: 'branch_manager', label: 'Trưởng CN' },
+  { key: 'accountant', label: 'Kế toán' },
   { key: 'sales', label: 'NVKD' },
   { key: 'warehouse', label: 'Thủ kho' },
   { key: 'driver', label: 'Tài xế' },
@@ -73,6 +75,7 @@ const FILTER_OPTIONS: { key: DirectoryFilter; label: string }[] = [
 
 const ROLE_BADGE_CLASSES: Record<UserRole, string> = {
   branch_manager: 'bg-slate-900 text-white border-slate-900',
+  accountant: 'bg-[#ECFBFE] text-[#0C4A6E] border-[#99E2F3]',
   sales: 'bg-blue-50 text-blue-800 border-blue-200',
   warehouse: 'bg-amber-50 text-amber-800 border-amber-200',
   driver: 'bg-emerald-50 text-emerald-800 border-emerald-200',
@@ -1068,6 +1071,7 @@ export default function StaffWorkspace({
     const counts: Record<DirectoryFilter, number> = {
       all: directoryUsers.length,
       branch_manager: 0,
+      accountant: 0,
       sales: 0,
       warehouse: 0,
       driver: 0,
@@ -1425,7 +1429,7 @@ export default function StaffWorkspace({
                 <button
                   type="button"
                   onClick={openCreateStaffModal}
-                  className="w-full sm:w-auto min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors shrink-0 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] px-4 rounded-lg bg-[#31C3E3] hover:bg-[#22B2D3] text-slate-950 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors shrink-0 cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4 shrink-0" aria-hidden="true" />
                   <span>Thêm nhân sự</span>
@@ -1449,14 +1453,14 @@ export default function StaffWorkspace({
                   aria-pressed={selected}
                   className={`min-h-[44px] px-3.5 rounded-lg border text-sm font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                     selected
-                      ? 'bg-slate-900 border-slate-900 text-white'
+                      ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
                       : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <span>{opt.label}</span>
                   <span
                     className={`text-xs font-mono tabular-nums ${
-                      selected ? 'text-slate-300' : 'text-slate-500'
+                      selected ? 'text-slate-900' : 'text-slate-500'
                     }`}
                   >
                     ({filterCounts[opt.key]})
@@ -1481,7 +1485,7 @@ export default function StaffWorkspace({
                 <button
                   type="button"
                   onClick={openCreateStaffModal}
-                  className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[44px] px-4 rounded-lg bg-[#31C3E3] hover:bg-[#22B2D3] text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4 shrink-0" aria-hidden="true" />
                   <span>Thêm nhân sự đầu tiên</span>

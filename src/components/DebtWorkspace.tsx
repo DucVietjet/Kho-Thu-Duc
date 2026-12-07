@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
-  CUSTOMER_TYPE_LABELS,
   Customer,
   ORDER_STATUS_LABELS,
   Order,
@@ -16,7 +15,6 @@ import {
   Building2,
   CalendarClock,
   CheckCircle2,
-  CreditCard,
   Filter,
   Landmark,
   Phone,
@@ -83,13 +81,12 @@ const DEBT_ELIGIBLE_STATUSES = new Set<Order['status']>([
 ]);
 
 const PAYMENT_METHOD_OPTIONS: {
-  value: PaymentMethod;
+  value: Exclude<PaymentMethod, 'card'>;
   label: string;
   icon: typeof Banknote;
 }[] = [
   { value: 'bank_transfer', label: 'Chuyển khoản', icon: Landmark },
   { value: 'cash', label: 'Tiền mặt', icon: Banknote },
-  { value: 'card', label: 'Thẻ', icon: CreditCard },
 ];
 
 const AGING_FILTER_OPTIONS: { key: AgingBucket; label: string }[] = [
@@ -290,7 +287,7 @@ function CollectDebtModal({ target, onClose, onSubmit }: CollectDebtModalProps) 
             <span className="block text-xs font-medium text-slate-700">
               Phương thức thanh toán
             </span>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               {PAYMENT_METHOD_OPTIONS.map((opt) => {
                 const Icon = opt.icon;
                 const active = paymentMethod === opt.value;
@@ -303,7 +300,7 @@ function CollectDebtModal({ target, onClose, onSubmit }: CollectDebtModalProps) 
                     onClick={() => setPaymentMethod(opt.value)}
                     className={`min-h-[44px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                       active
-                        ? 'bg-slate-900 border-slate-900 text-white'
+                        ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
                         : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
                     }`}
                   >
@@ -678,7 +675,7 @@ export default function DebtWorkspace({
       orderId: null,
       customerId: customer.id,
       title: customer.name,
-      subtitle: CUSTOMER_TYPE_LABELS[customer.customer_type],
+      subtitle: customer.address ? `Cửa hàng — ${customer.address}` : 'Cửa hàng đối tác',
       customerPhone: customer.phone,
       maxAmount: customer.debt_balance,
     });
@@ -689,7 +686,7 @@ export default function DebtWorkspace({
       {/* Tiêu đề & Bộ lọc NVKD dành cho Trưởng chi nhánh */}
       <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
+          <div className="w-10 h-10 rounded-lg bg-[#31C3E3] text-slate-950 flex items-center justify-center shrink-0">
             <Wallet className="w-5 h-5" aria-hidden="true" />
           </div>
           <div>
@@ -1245,8 +1242,8 @@ export default function DebtWorkspace({
                         <div className="min-w-0">
                           <div className="font-bold text-sm text-slate-900">{customer.name}</div>
                           <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                            <span className="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 text-xs text-slate-700">
-                              {CUSTOMER_TYPE_LABELS[customer.customer_type]}
+                            <span className="px-2 py-0.5 rounded border border-[#99E2F3] bg-[#ECFBFE] text-xs text-[#0C4A6E] font-medium">
+                              Cửa hàng
                             </span>
                             {assignedSales && (
                               <span className="text-xs text-slate-500 inline-flex items-center gap-1">
@@ -1314,8 +1311,8 @@ export default function DebtWorkspace({
                   <table className="w-full text-sm text-left border-collapse">
                     <thead>
                       <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                        <th className="px-4 py-3">Khách hàng</th>
-                        <th className="px-4 py-3">Phân loại</th>
+                        <th className="px-4 py-3">Cửa hàng / Đối tác</th>
+                        <th className="px-4 py-3">Địa chỉ / MST</th>
                         <th className="px-4 py-3">NVKD phụ trách</th>
                         <th className="px-4 py-3 text-right">Đơn còn nợ</th>
                         <th className="px-4 py-3 text-right">Dư nợ hiện tại</th>
@@ -1339,10 +1336,11 @@ export default function DebtWorkspace({
                                 {customer.phone}
                               </div>
                             </td>
-                            <td className="px-4 py-3">
-                              <span className="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 text-xs text-slate-700">
-                                {CUSTOMER_TYPE_LABELS[customer.customer_type]}
-                              </span>
+                            <td className="px-4 py-3 text-xs text-slate-600">
+                              <div>{customer.address || 'Chưa cập nhật địa chỉ'}</div>
+                              {customer.tax_code && (
+                                <div className="font-mono text-slate-500">MST: {customer.tax_code}</div>
+                              )}
                             </td>
                             <td className="px-4 py-3 text-slate-700">
                               {assignedSales || 'Chưa gán NVKD'}

@@ -629,13 +629,14 @@ export default function DriverPodWorkspace({
   }, [lightboxImage]);
 
   const isStrictDriver = currentUser.role === 'driver';
-  const isDriverRole = isStrictDriver || currentUser.role === 'branch_manager';
+  const isDriverRole =
+    isStrictDriver || currentUser.role === 'sales' || currentUser.role === 'branch_manager';
   const productsById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
 
   const driverFilterOptions = useMemo(() => {
     const map = new Map<string, string>();
     for (const d of drivers) {
-      if (d.role === 'driver' || d.role === 'branch_manager') {
+      if (d.role === 'driver' || d.role === 'sales' || d.role === 'branch_manager') {
         map.set(d.id, d.full_name);
       }
     }
@@ -1236,7 +1237,7 @@ export default function DriverPodWorkspace({
                                   onClick={() => setSelectedInTransitId(ord.id)}
                                   className={`min-h-[44px] px-3.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
                                     isSelected
-                                      ? 'bg-slate-900 border-slate-900 text-white'
+                                      ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
                                       : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
                                   }`}
                                 >

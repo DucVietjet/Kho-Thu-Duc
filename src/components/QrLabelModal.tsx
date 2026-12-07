@@ -230,7 +230,7 @@ export default function QrLabelModal({
             type="button"
             onClick={handleDownloadPng}
             disabled={exportingPng}
-            className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+            className="min-h-[44px] px-4 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] disabled:bg-slate-200 text-slate-950 font-semibold text-sm inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
           >
             <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>{exportingPng ? 'Đang xuất ảnh...' : 'Tải ảnh tem PNG'}</span>

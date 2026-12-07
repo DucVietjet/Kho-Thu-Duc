@@ -92,7 +92,7 @@ function formatVnd(amount: number): string {
 function getAllowedModes(role: UserRole): ImportMode[] {
   if (role === 'branch_manager') return ['products', 'customers'];
   if (role === 'warehouse') return ['products'];
-  if (role === 'sales') return ['customers'];
+  if (role === 'sales' || role === 'accountant') return ['customers'];
   return [];
 }
 
@@ -163,6 +163,24 @@ function rebuildPreviewSummary<T>(rows: ImportPreviewRow<T>[]): ImportPreviewRes
 function hasProductRowMutation(row: ProductImportRow, existing?: TileProduct): boolean {
   if (!existing) return true;
   if (row.name !== undefined && row.name.trim() !== existing.name.trim()) return true;
+  if (
+    row.product_category !== undefined &&
+    row.product_category !== (existing.product_category || 'architectural_tile')
+  ) {
+    return true;
+  }
+  if (
+    row.product_group !== undefined &&
+    row.product_group !== (existing.product_group || 'I')
+  ) {
+    return true;
+  }
+  if (
+    row.unit_label !== undefined &&
+    row.unit_label.trim() !== (existing.unit_label || 'Thùng').trim()
+  ) {
+    return true;
+  }
   if (row.size_label !== undefined && row.size_label.trim() !== existing.size_label.trim()) return true;
   if (row.material !== undefined && row.material.trim() !== existing.material.trim()) return true;
   if (row.surface !== undefined && row.surface.trim() !== existing.surface.trim()) return true;
@@ -187,6 +205,9 @@ function toBulkProductInput(row: ProductImportRow): BulkProductUpsertInput {
   return {
     sku: row.sku,
     ...(row.name !== undefined ? { name: row.name } : {}),
+    ...(row.product_category !== undefined ? { product_category: row.product_category } : {}),
+    ...(row.product_group !== undefined ? { product_group: row.product_group } : {}),
+    ...(row.unit_label !== undefined ? { unit_label: row.unit_label } : {}),
     ...(row.size_label !== undefined ? { size_label: row.size_label } : {}),
     ...(row.material !== undefined ? { material: row.material } : {}),
     ...(row.surface !== undefined ? { surface: row.surface } : {}),
@@ -270,6 +291,7 @@ export default function ImportDataModal({
   const isManager = userRole === 'branch_manager';
   const isWarehouse = userRole === 'warehouse';
   const isSales = userRole === 'sales';
+  const isAccountant = userRole === 'accountant';
 
   useEffect(() => {
     if (!isOpen) return;
@@ -504,7 +526,9 @@ export default function ImportDataModal({
           name: row.name,
           phone: row.phone,
           ...(row.address !== undefined ? { address: row.address } : {}),
-          ...(row.customer_type !== undefined ? { customer_type: row.customer_type } : {}),
+          ...(row.tax_code !== undefined ? { tax_code: row.tax_code } : {}),
+          ...(row.contact_name !== undefined ? { contact_name: row.contact_name } : {}),
+          customer_type: 'contractor',
           ...(isSales ? { assigned_sales_id: currentUserId } : {}),
           ...(row.external_ref_id !== undefined ? { external_ref_id: row.external_ref_id } : {}),
         }));
@@ -543,8 +567,8 @@ export default function ImportDataModal({
               <h3 id="import-modal-title" className="text-base font-bold text-slate-900 truncate">
                 {isWarehouse
                   ? 'Nhập tồn kho theo lô từ Excel / PDF'
-                  : isSales
-                    ? 'Nhập danh sách Khách hàng từ Excel / PDF'
+                  : isSales || isAccountant
+                    ? 'Nhập danh sách Cửa hàng từ Excel / PDF'
                     : 'Nhập dữ liệu hàng loạt từ Excel / PDF'}
               </h3>
               <p className="text-xs text-slate-500 truncate mt-0.5">
@@ -612,14 +636,14 @@ export default function ImportDataModal({
                       }`}
                     >
                       <Users className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span>Khách hàng / Thầu thợ</span>
+                      <span>Danh sách Cửa hàng</span>
                     </button>
                   </div>
                 ) : (
                   <div className="text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
                     {isWarehouse
                       ? 'Chế độ Thủ kho: chỉ cập nhật tồn kho lô (tile_lots) cho các mã SKU đã có trong hệ thống.'
-                      : 'Chế độ NVKD: nhập hoặc cập nhật danh bạ Khách hàng / Thầu thợ của chi nhánh.'}
+                      : 'Nhập hoặc cập nhật danh bạ Cửa hàng đối tác của chi nhánh.'}
                   </div>
                 )}
 
