@@ -293,6 +293,10 @@ export default function SalesOrderWorkspace({
     () => new Map(products.map((p) => [p.id, p])),
     [products]
   );
+  const activeProducts = useMemo(
+    () => products.filter((p) => p.is_active !== false),
+    [products]
+  );
   const lotsById = useMemo(() => new Map(lots.map((l) => [l.id, l])), [lots]);
   const customersById = useMemo(
     () => new Map(customers.map((c) => [c.id, c])),
@@ -317,7 +321,11 @@ export default function SalesOrderWorkspace({
   // Chuẩn hóa dòng gạch với fallback tự động khi danh mục mới được tải
   const resolvedLines = useMemo(() => {
     return orderLines.map((line) => {
-      const product = productsById.get(line.productId) || products[0];
+      const matchedProduct = productsById.get(line.productId);
+      const product =
+        matchedProduct && matchedProduct.is_active !== false
+          ? matchedProduct
+          : activeProducts[0];
       const productLots = product
         ? lots.filter((l) => l.product_id === product.id)
         : [];
@@ -349,7 +357,7 @@ export default function SalesOrderWorkspace({
         availableBoxes,
       };
     });
-  }, [orderLines, productsById, products, lots, contractorPricing]);
+  }, [orderLines, productsById, activeProducts, lots, contractorPricing]);
 
   const orderTotals = useMemo(() => {
     let totalAmount = 0;
@@ -484,7 +492,7 @@ export default function SalesOrderWorkspace({
   };
 
   const handleAddOrderLine = () => {
-    const defaultProd = products[0];
+    const defaultProd = activeProducts[0];
     const defaultLot = defaultProd
       ? lots.find((l) => l.product_id === defaultProd.id)
       : undefined;
@@ -519,7 +527,7 @@ export default function SalesOrderWorkspace({
     setAiNote(null);
     setOrderError(null);
     try {
-      const data = parseZaloMessageLocally(zaloText, products);
+      const data = parseZaloMessageLocally(zaloText, activeProducts);
       const parsedPhone = normalizePhone(data.customerPhone);
       const matchedCustomer = parsedPhone
         ? customers.find((c) => normalizePhone(c.phone) === parsedPhone)
@@ -640,8 +648,8 @@ export default function SalesOrderWorkspace({
       setOrderLines([
         {
           key: 'line-1',
-          productId: products[0]?.id || '',
-          lotId: lots.find((l) => l.product_id === products[0]?.id)?.id || '',
+          productId: activeProducts[0]?.id || '',
+          lotId: lots.find((l) => l.product_id === activeProducts[0]?.id)?.id || '',
           qtyBoxes: 10,
         },
       ]);
@@ -1208,16 +1216,20 @@ export default function SalesOrderWorkspace({
                       }
                       className="w-full min-h-[44px] mt-1 rounded-xl border border-slate-300 px-3 text-sm bg-white"
                     >
-                      {products.map((p) => {
-                        const tierPrice = contractorPricing
-                          ? p.contractor_price
-                          : p.retail_price;
-                        return (
-                          <option key={p.id} value={p.id}>
-                            [{p.sku}] {p.name} ({formatVND(tierPrice)}/thùng)
-                          </option>
-                        );
-                      })}
+                      {activeProducts.length === 0 ? (
+                        <option value="">Chưa có mã gạch đang mở bán</option>
+                      ) : (
+                        activeProducts.map((p) => {
+                          const tierPrice = contractorPricing
+                            ? p.contractor_price
+                            : p.retail_price;
+                          return (
+                            <option key={p.id} value={p.id}>
+                              [{p.sku}] {p.name} ({formatVND(tierPrice)}/thùng)
+                            </option>
+                          );
+                        })
+                      )}
                     </select>
                   </div>
 

@@ -9,21 +9,47 @@ import {
   TileProduct,
   UserProfile,
 } from '@/types/domain';
+import { formatVND } from '@/lib/demo-data';
 import {
   AlertCircle,
   AlertTriangle,
+  Archive,
   ArrowDownToLine,
   Boxes,
   ClipboardCheck,
   FileSpreadsheet,
   History,
+  Layers,
   PackageCheck,
+  Pencil,
+  Plus,
   Printer,
   QrCode,
+  RotateCcw,
   Search,
+  Trash2,
   Truck,
   X,
 } from 'lucide-react';
+
+export interface SaveWarehouseProductPayload {
+  productId?: string;
+  sku: string;
+  name: string;
+  size_label: string;
+  material: string;
+  surface: string;
+  sqm_per_box: number;
+  pieces_per_box: number;
+  weight_kg_per_box: number;
+  retail_price: number;
+  contractor_price: number;
+  cost_price?: number;
+  is_active?: boolean;
+  initialLotCode?: string;
+  initialShadeTone?: string;
+  initialQty?: number;
+}
 
 interface WarehouseWorkspaceProps {
   products: TileProduct[];
@@ -46,6 +72,8 @@ interface WarehouseWorkspaceProps {
     isBreakage: boolean,
     reason: string
   ) => Promise<void> | void;
+  onSaveProduct?: (input: SaveWarehouseProductPayload) => Promise<void> | void;
+  onDeleteProduct?: (productId: string) => Promise<'deleted' | 'archived' | void> | void;
   onOpenImportModal?: () => void;
   onOpenQrScanner?: () => void;
   onOpenQrLabel?: (product: TileProduct, lot: TileLot) => void;
@@ -53,7 +81,7 @@ interface WarehouseWorkspaceProps {
   onQrLotSelectionConsumed?: () => void;
 }
 
-type WarehouseTab = 'export_queue' | 'stock_lots' | 'import_history';
+type WarehouseTab = 'export_queue' | 'stock_lots' | 'import_history' | 'catalog';
 
 const DEFAULT_VEHICLE_CAPACITY_KG = 1500;
 const NEAR_CAPACITY_RATIO = 0.85;
@@ -311,6 +339,8 @@ export default function WarehouseWorkspace({
   onConfirmExport,
   onImportStock,
   onStocktakeAdjust,
+  onSaveProduct,
+  onDeleteProduct,
   onOpenImportModal,
   onOpenQrScanner,
   onOpenQrLabel,
@@ -356,6 +386,31 @@ export default function WarehouseWorkspace({
   const [adjustReason, setAdjustReason] = useState('');
   const [savingAdjust, setSavingAdjust] = useState(false);
 
+  // Danh mục mã gạch (Thêm / Sửa / Xóa)
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogStatusFilter, setCatalogStatusFilter] = useState<'all' | 'active' | 'archived'>('all');
+  const [productModalOpen, setProductModalOpen] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<TileProduct | null>(null);
+  const [formSku, setFormSku] = useState('');
+  const [formName, setFormName] = useState('');
+  const [formSizeLabel, setFormSizeLabel] = useState('60x60');
+  const [formMaterial, setFormMaterial] = useState('Porcelain');
+  const [formSurface, setFormSurface] = useState('Men bóng');
+  const [formSqmPerBox, setFormSqmPerBox] = useState('1.44');
+  const [formPiecesPerBox, setFormPiecesPerBox] = useState('4');
+  const [formWeightKgPerBox, setFormWeightKgPerBox] = useState('28');
+  const [formRetailPrice, setFormRetailPrice] = useState('');
+  const [formContractorPrice, setFormContractorPrice] = useState('');
+  const [formCostPrice, setFormCostPrice] = useState('');
+  const [formIsActive, setFormIsActive] = useState(true);
+  const [formInitialLotCode, setFormInitialLotCode] = useState('');
+  const [formInitialShadeTone, setFormInitialShadeTone] = useState('');
+  const [formInitialQty, setFormInitialQty] = useState('');
+  const [productFormError, setProductFormError] = useState<string | null>(null);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const [deleteProductTarget, setDeleteProductTarget] = useState<TileProduct | null>(null);
+  const [deletingProductId, setDeletingProductId] = useState<string | null>(null);
+
   useEffect(() => {
     if (!adjustLot) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -366,6 +421,28 @@ export default function WarehouseWorkspace({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [adjustLot, savingAdjust]);
+
+  useEffect(() => {
+    if (!productModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !savingProduct) {
+        setProductModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [productModalOpen, savingProduct]);
+
+  useEffect(() => {
+    if (!deleteProductTarget) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingProductId) {
+        setDeleteProductTarget(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [deleteProductTarget, deletingProductId]);
 
   const productsById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
   const lotsById = useMemo(() => new Map(lots.map((l) => [l.id, l])), [lots]);
@@ -388,6 +465,9 @@ export default function WarehouseWorkspace({
     const q = searchQuery.trim().toLowerCase();
     return lots.filter((l) => {
       const prod = productsById.get(l.product_id);
+      const isArchivedEmpty =
+        prod?.is_active === false && l.qty_on_hand === 0 && l.qty_reserved === 0;
+      if (isArchivedEmpty && !q) return false;
       const available = l.qty_on_hand - l.qty_reserved;
       if (onlyLowStock && available > 20) return false;
       if (!q) return true;
@@ -400,6 +480,54 @@ export default function WarehouseWorkspace({
     });
   }, [lots, productsById, searchQuery, onlyLowStock]);
 
+  const activeImportLots = useMemo(
+    () => lots.filter((l) => productsById.get(l.product_id)?.is_active !== false),
+    [lots, productsById]
+  );
+
+  const productStockSummary = useMemo(() => {
+    const summary = new Map<string, { onHand: number; reserved: number; lotCount: number }>();
+    for (const lot of lots) {
+      const prev = summary.get(lot.product_id) || { onHand: 0, reserved: 0, lotCount: 0 };
+      summary.set(lot.product_id, {
+        onHand: prev.onHand + lot.qty_on_hand,
+        reserved: prev.reserved + lot.qty_reserved,
+        lotCount: prev.lotCount + 1,
+      });
+    }
+    return summary;
+  }, [lots]);
+
+  const activeProductsCount = useMemo(
+    () => products.filter((p) => p.is_active !== false).length,
+    [products]
+  );
+  const archivedProductsCount = products.length - activeProductsCount;
+
+  const filteredCatalogProducts = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    return products
+      .filter((p) => {
+        const isActive = p.is_active !== false;
+        if (catalogStatusFilter === 'active' && !isActive) return false;
+        if (catalogStatusFilter === 'archived' && isActive) return false;
+        if (!q) return true;
+        return (
+          p.sku.toLowerCase().includes(q) ||
+          p.name.toLowerCase().includes(q) ||
+          p.size_label.toLowerCase().includes(q) ||
+          p.material.toLowerCase().includes(q) ||
+          p.surface.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const aActive = a.is_active !== false ? 0 : 1;
+        const bActive = b.is_active !== false ? 0 : 1;
+        if (aActive !== bActive) return aActive - bActive;
+        return a.sku.localeCompare(b.sku, 'vi');
+      });
+  }, [products, catalogSearch, catalogStatusFilter]);
+
   const totalBoxes = useMemo(() => lots.reduce((s, l) => s + l.qty_on_hand, 0), [lots]);
   const totalReserved = useMemo(() => lots.reduce((s, l) => s + l.qty_reserved, 0), [lots]);
   const lowLotsCount = useMemo(
@@ -407,7 +535,12 @@ export default function WarehouseWorkspace({
     [lots]
   );
 
-  const effectiveImportLotId = lotsById.has(importLotId) ? importLotId : lots[0]?.id || '';
+  const effectiveImportLotId = useMemo(() => {
+    if (activeImportLots.some((l) => l.id === importLotId)) {
+      return importLotId;
+    }
+    return activeImportLots[0]?.id || '';
+  }, [activeImportLots, importLotId]);
 
   const getSelectedDriverId = (order: Order): string => {
     const chosen = selectedDrivers[order.id];
@@ -477,6 +610,202 @@ export default function WarehouseWorkspace({
       setActionError(err instanceof Error ? err.message : 'Không thể lưu kết quả kiểm kê.');
     } finally {
       setSavingAdjust(false);
+    }
+  };
+
+  const openCreateProductModal = () => {
+    setEditingProduct(null);
+    setFormSku('');
+    setFormName('');
+    setFormSizeLabel('60x60');
+    setFormMaterial('Porcelain');
+    setFormSurface('Men bóng');
+    setFormSqmPerBox('1.44');
+    setFormPiecesPerBox('4');
+    setFormWeightKgPerBox('28');
+    setFormRetailPrice('');
+    setFormContractorPrice('');
+    setFormCostPrice('');
+    setFormIsActive(true);
+    setFormInitialLotCode('');
+    setFormInitialShadeTone('');
+    setFormInitialQty('');
+    setProductFormError(null);
+    setProductModalOpen(true);
+  };
+
+  const openEditProductModal = (product: TileProduct) => {
+    setEditingProduct(product);
+    setFormSku(product.sku);
+    setFormName(product.name);
+    setFormSizeLabel(product.size_label);
+    setFormMaterial(product.material);
+    setFormSurface(product.surface);
+    setFormSqmPerBox(String(product.sqm_per_box));
+    setFormPiecesPerBox(String(product.pieces_per_box));
+    setFormWeightKgPerBox(String(product.weight_kg_per_box));
+    setFormRetailPrice(String(product.retail_price));
+    setFormContractorPrice(String(product.contractor_price));
+    setFormCostPrice(
+      canImportCatalog && product.cost_price != null ? String(product.cost_price) : ''
+    );
+    setFormIsActive(product.is_active !== false);
+    setFormInitialLotCode('');
+    setFormInitialShadeTone('');
+    setFormInitialQty('');
+    setProductFormError(null);
+    setProductModalOpen(true);
+  };
+
+  const handleSubmitProductForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveProduct) return;
+
+    const cleanSku = formSku.trim().toUpperCase();
+    const cleanName = formName.trim();
+    const cleanSize = formSizeLabel.trim();
+    const cleanMaterial = formMaterial.trim();
+    const cleanSurface = formSurface.trim();
+
+    if (!cleanSku) {
+      setProductFormError('Vui lòng nhập mã SKU gạch.');
+      return;
+    }
+    if (!cleanName) {
+      setProductFormError('Vui lòng nhập tên sản phẩm gạch.');
+      return;
+    }
+    if (!cleanSize || !cleanMaterial || !cleanSurface) {
+      setProductFormError('Vui lòng nhập đầy đủ quy cách, chất liệu và bề mặt.');
+      return;
+    }
+
+    const duplicateSku = products.find(
+      (p) => p.sku.trim().toUpperCase() === cleanSku && p.id !== editingProduct?.id
+    );
+    if (duplicateSku) {
+      setProductFormError(`Mã gạch "${cleanSku}" đã tồn tại trong danh mục chi nhánh.`);
+      return;
+    }
+
+    const sqmPerBox = Number(formSqmPerBox);
+    const piecesPerBox = Number(formPiecesPerBox);
+    const weightKgPerBox = Number(formWeightKgPerBox);
+    const retailPrice = Number(formRetailPrice);
+    const contractorPrice = Number(formContractorPrice);
+
+    if (!Number.isFinite(sqmPerBox) || sqmPerBox <= 0) {
+      setProductFormError('Số m²/thùng phải lớn hơn 0.');
+      return;
+    }
+    if (!Number.isFinite(piecesPerBox) || piecesPerBox < 1) {
+      setProductFormError('Số viên/thùng phải lớn hơn hoặc bằng 1.');
+      return;
+    }
+    if (!Number.isFinite(weightKgPerBox) || weightKgPerBox <= 0) {
+      setProductFormError('Khối lượng (kg/thùng) phải lớn hơn 0.');
+      return;
+    }
+    if (!Number.isFinite(retailPrice) || retailPrice < 0) {
+      setProductFormError('Giá bán lẻ phải là số hợp lệ (>= 0).');
+      return;
+    }
+    if (!Number.isFinite(contractorPrice) || contractorPrice < 0) {
+      setProductFormError('Giá thợ / công trình phải là số hợp lệ (>= 0).');
+      return;
+    }
+
+    let parsedCostPrice: number | undefined;
+    if (canImportCatalog && formCostPrice.trim() !== '') {
+      const val = Number(formCostPrice);
+      if (!Number.isFinite(val) || val < 0) {
+        setProductFormError('Giá vốn phải là số hợp lệ (>= 0).');
+        return;
+      }
+      parsedCostPrice = Math.round(val);
+    }
+
+    let parsedInitialQty: number | undefined;
+    if (!editingProduct && formInitialQty.trim() !== '') {
+      const qVal = Number(formInitialQty);
+      if (!Number.isFinite(qVal) || qVal < 0) {
+        setProductFormError('Tồn đầu kỳ (thùng) phải là số hợp lệ (>= 0).');
+        return;
+      }
+      parsedInitialQty = Math.round(qVal);
+    }
+
+    setProductFormError(null);
+    setActionError(null);
+    setSavingProduct(true);
+    try {
+      await onSaveProduct({
+        productId: editingProduct?.id,
+        sku: cleanSku,
+        name: cleanName,
+        size_label: cleanSize,
+        material: cleanMaterial,
+        surface: cleanSurface,
+        sqm_per_box: sqmPerBox,
+        pieces_per_box: Math.round(piecesPerBox),
+        weight_kg_per_box: weightKgPerBox,
+        retail_price: Math.round(retailPrice),
+        contractor_price: Math.round(contractorPrice),
+        cost_price: parsedCostPrice,
+        is_active: formIsActive,
+        initialLotCode: !editingProduct ? formInitialLotCode.trim() || undefined : undefined,
+        initialShadeTone: !editingProduct ? formInitialShadeTone.trim() || undefined : undefined,
+        initialQty: !editingProduct ? parsedInitialQty : undefined,
+      });
+      setProductModalOpen(false);
+      setEditingProduct(null);
+      setSubTab('catalog');
+    } catch (err) {
+      setProductFormError(err instanceof Error ? err.message : 'Không thể lưu thông tin mã gạch.');
+    } finally {
+      setSavingProduct(false);
+    }
+  };
+
+  const handleConfirmDeleteProduct = async () => {
+    if (!deleteProductTarget || !onDeleteProduct) return;
+    setActionError(null);
+    setDeletingProductId(deleteProductTarget.id);
+    try {
+      await onDeleteProduct(deleteProductTarget.id);
+      setDeleteProductTarget(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Không thể xóa mã gạch.');
+      setDeleteProductTarget(null);
+    } finally {
+      setDeletingProductId(null);
+    }
+  };
+
+  const handleReactivateProduct = async (product: TileProduct) => {
+    if (!onSaveProduct) return;
+    setActionError(null);
+    setDeletingProductId(product.id);
+    try {
+      await onSaveProduct({
+        productId: product.id,
+        sku: product.sku,
+        name: product.name,
+        size_label: product.size_label,
+        material: product.material,
+        surface: product.surface,
+        sqm_per_box: product.sqm_per_box,
+        pieces_per_box: product.pieces_per_box,
+        weight_kg_per_box: product.weight_kg_per_box,
+        retail_price: product.retail_price,
+        contractor_price: product.contractor_price,
+        cost_price: canImportCatalog ? product.cost_price : undefined,
+        is_active: true,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Không thể khôi phục mã gạch.');
+    } finally {
+      setDeletingProductId(null);
     }
   };
 
@@ -563,10 +892,35 @@ export default function WarehouseWorkspace({
             <History className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>Nhập kho & Thẻ kho</span>
           </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'catalog'}
+            onClick={() => setSubTab('catalog')}
+            className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
+              subTab === 'catalog'
+                ? 'bg-[#334155] text-white'
+                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <Layers className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Danh mục gạch ({products.length})</span>
+          </button>
         </div>
 
-        {(onOpenQrScanner || onOpenImportModal) && (
+        {(onOpenQrScanner || onOpenImportModal || (canImportCatalog && onSaveProduct)) && (
           <div className="flex flex-wrap gap-2">
+            {canImportCatalog && onSaveProduct && (
+              <button
+                type="button"
+                onClick={openCreateProductModal}
+                className="min-h-[44px] px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors duration-150 cursor-pointer"
+              >
+                <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Thêm mã gạch</span>
+              </button>
+            )}
             {onOpenQrScanner && (
               <button
                 type="button"
@@ -1051,13 +1405,13 @@ export default function WarehouseWorkspace({
                 id="import-lot"
                 value={effectiveImportLotId}
                 onChange={(e) => setImportLotId(e.target.value)}
-                disabled={lots.length === 0}
+                disabled={activeImportLots.length === 0}
                 className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-xs bg-white cursor-pointer disabled:bg-slate-100"
               >
-                {lots.length === 0 ? (
-                  <option value="">Chưa có lô gạch nào</option>
+                {activeImportLots.length === 0 ? (
+                  <option value="">Chưa có lô gạch đang bán nào</option>
                 ) : (
-                  lots.map((l) => {
+                  activeImportLots.map((l) => {
                     const prod = productsById.get(l.product_id);
                     return (
                       <option key={l.id} value={l.id}>
@@ -1272,6 +1626,716 @@ export default function WarehouseWorkspace({
               {savingAdjust ? 'Đang lưu kiểm kê...' : 'Lưu kết quả kiểm kê'}
             </button>
           </form>
+        </div>
+      )}
+
+      {/* TAB 4: DANH MỤC MÃ GẠCH (SKU) */}
+      {subTab === 'catalog' && (
+        <section aria-label="Danh mục mã gạch chi nhánh" className="space-y-3">
+          <div className="bg-white rounded-xl border border-slate-200 p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-md">
+              <Search
+                className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={catalogSearch}
+                onChange={(e) => setCatalogSearch(e.target.value)}
+                placeholder="Tìm mã SKU, tên gạch, kích thước, chất liệu..."
+                aria-label="Tìm kiếm mã gạch trong danh mục"
+                className="w-full min-h-[44px] pl-9 pr-3 rounded-lg border border-slate-300 text-sm text-slate-900"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  { id: 'all', label: `Tất cả (${products.length})` },
+                  { id: 'active', label: `Đang bán (${activeProductsCount})` },
+                  { id: 'archived', label: `Ngừng bán (${archivedProductsCount})` },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setCatalogStatusFilter(opt.id)}
+                  className={`min-h-[44px] px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                    catalogStatusFilter === opt.id
+                      ? 'bg-[#334155] border-[#334155] text-white'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+
+              {canImportCatalog && onSaveProduct && (
+                <button
+                  type="button"
+                  onClick={openCreateProductModal}
+                  className="min-h-[44px] px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Thêm mã gạch</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {filteredCatalogProducts.length === 0 ? (
+            <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500 space-y-3">
+              <p>Chưa có mã gạch nào phù hợp với bộ lọc hiện tại.</p>
+              {canImportCatalog && onSaveProduct && products.length === 0 && (
+                <button
+                  type="button"
+                  onClick={openCreateProductModal}
+                  className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Tạo mã gạch đầu tiên</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Mobile Card View (< 768px) */}
+              <div className="md:hidden space-y-3">
+                {filteredCatalogProducts.map((prod) => {
+                  const isActive = prod.is_active !== false;
+                  const stock = productStockSummary.get(prod.id) || {
+                    onHand: 0,
+                    reserved: 0,
+                    lotCount: 0,
+                  };
+                  const isBusy = deletingProductId === prod.id;
+
+                  return (
+                    <article
+                      key={prod.id}
+                      className={`bg-white rounded-xl border p-4 space-y-3 ${
+                        isActive ? 'border-slate-200' : 'border-slate-200 bg-slate-50/70'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-sm text-slate-900">
+                              {prod.sku}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded border text-xs font-medium ${
+                                isActive
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                  : 'bg-slate-100 border-slate-300 text-slate-600'
+                              }`}
+                            >
+                              {isActive ? 'Đang bán' : 'Ngừng bán'}
+                            </span>
+                          </div>
+                          <h3 className="font-semibold text-sm text-slate-900 mt-1">{prod.name}</h3>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-xs">
+                        <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
+                          <div className="text-slate-500">Quy cách</div>
+                          <div className="font-semibold text-slate-900 mt-0.5">
+                            <span className="font-mono tabular-nums">{prod.size_label}</span> cm
+                          </div>
+                          <div className="text-slate-600 mt-0.5">
+                            {prod.material} | {prod.surface}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
+                          <div className="text-slate-500">Đóng gói & Tồn kho</div>
+                          <div className="font-semibold text-slate-900 mt-0.5 font-mono tabular-nums">
+                            {prod.sqm_per_box} m² ({prod.pieces_per_box}v | {prod.weight_kg_per_box} kg)
+                          </div>
+                          <div className="text-slate-600 mt-0.5 font-mono tabular-nums">
+                            Tồn: {stock.onHand} thùng ({stock.lotCount} lô)
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
+                        <div>
+                          <span className="text-slate-500">Lẻ: </span>
+                          <span className="font-mono tabular-nums font-bold text-slate-900">
+                            {formatVND(prod.retail_price)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Thợ: </span>
+                          <span className="font-mono tabular-nums font-semibold text-blue-700">
+                            {formatVND(prod.contractor_price)}
+                          </span>
+                        </div>
+                        {canImportCatalog && (
+                          <div>
+                            <span className="text-slate-500">Vốn: </span>
+                            <span className="font-mono tabular-nums font-semibold text-slate-700">
+                              {prod.cost_price != null ? formatVND(prod.cost_price) : 'Chưa nhập'}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {canImportCatalog && (onSaveProduct || onDeleteProduct) && (
+                        <div className="grid grid-cols-2 gap-2 pt-1">
+                          {onSaveProduct && (
+                            <button
+                              type="button"
+                              onClick={() => openEditProductModal(prod)}
+                              disabled={isBusy}
+                              className="min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <Pencil className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>Sửa mã gạch</span>
+                            </button>
+                          )}
+                          {!isActive && onSaveProduct ? (
+                            <button
+                              type="button"
+                              onClick={() => handleReactivateProduct(prod)}
+                              disabled={isBusy}
+                              className="min-h-[44px] px-3 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-800 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>{isBusy ? 'Đang bật...' : 'Bán lại'}</span>
+                            </button>
+                          ) : (
+                            onDeleteProduct && (
+                              <button
+                                type="button"
+                                onClick={() => setDeleteProductTarget(prod)}
+                                disabled={isBusy}
+                                className="min-h-[44px] px-3 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-xs font-semibold text-red-700 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                <span>Xóa mã gạch</span>
+                              </button>
+                            )
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Table View (>= 768px) */}
+              <div className="hidden md:block bg-white rounded-xl border border-slate-200 overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm text-left border-collapse">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs font-semibold">
+                      <tr>
+                        <th className="py-3.5 px-4">Mã gạch & Tên sản phẩm</th>
+                        <th className="py-3.5 px-4">Quy cách & Đóng gói</th>
+                        <th className="py-3.5 px-4 text-right">Giá lẻ / Giá thợ</th>
+                        {canImportCatalog && <th className="py-3.5 px-4 text-right">Giá vốn</th>}
+                        <th className="py-3.5 px-4 text-right">Tồn chi nhánh</th>
+                        <th className="py-3.5 px-4">Trạng thái</th>
+                        {canImportCatalog && (onSaveProduct || onDeleteProduct) && (
+                          <th className="py-3.5 px-4 text-right">Thao tác</th>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredCatalogProducts.map((prod) => {
+                        const isActive = prod.is_active !== false;
+                        const stock = productStockSummary.get(prod.id) || {
+                          onHand: 0,
+                          reserved: 0,
+                          lotCount: 0,
+                        };
+                        const isBusy = deletingProductId === prod.id;
+
+                        return (
+                          <tr
+                            key={prod.id}
+                            className={isActive ? 'hover:bg-slate-50' : 'bg-slate-50/70'}
+                          >
+                            <td className="py-3 px-4">
+                              <div className="font-mono font-bold text-slate-900">{prod.sku}</div>
+                              <div className="text-xs font-medium text-slate-700 mt-0.5">
+                                {prod.name}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-xs text-slate-700">
+                              <div>
+                                <span className="font-mono tabular-nums font-semibold">
+                                  {prod.size_label}
+                                </span>{' '}
+                                cm | {prod.material} ({prod.surface})
+                              </div>
+                              <div className="text-slate-500 mt-0.5 font-mono tabular-nums">
+                                {prod.sqm_per_box} m²/thùng | {prod.pieces_per_box} viên |{' '}
+                                {prod.weight_kg_per_box} kg
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-right text-xs">
+                              <div className="font-mono tabular-nums font-bold text-slate-900">
+                                {formatVND(prod.retail_price)}
+                              </div>
+                              <div className="font-mono tabular-nums text-blue-700 mt-0.5">
+                                Thợ: {formatVND(prod.contractor_price)}
+                              </div>
+                            </td>
+                            {canImportCatalog && (
+                              <td className="py-3 px-4 text-right text-xs font-mono tabular-nums text-slate-700">
+                                {prod.cost_price != null ? formatVND(prod.cost_price) : 'Chưa nhập'}
+                              </td>
+                            )}
+                            <td className="py-3 px-4 text-right text-xs font-mono tabular-nums">
+                              <div className="font-bold text-slate-900">{stock.onHand} thùng</div>
+                              <div className="text-slate-500 mt-0.5">{stock.lotCount} lô</div>
+                            </td>
+                            <td className="py-3 px-4">
+                              <span
+                                className={`inline-flex items-center px-2.5 py-0.5 rounded border text-xs font-medium ${
+                                  isActive
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : 'bg-slate-100 border-slate-300 text-slate-600'
+                                }`}
+                              >
+                                {isActive ? 'Đang bán' : 'Ngừng bán'}
+                              </span>
+                            </td>
+                            {canImportCatalog && (onSaveProduct || onDeleteProduct) && (
+                              <td className="py-3 px-4 text-right">
+                                <div className="inline-flex items-center justify-end gap-2">
+                                  {onSaveProduct && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditProductModal(prod)}
+                                      disabled={isBusy}
+                                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800 cursor-pointer disabled:opacity-50"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                      <span>Sửa</span>
+                                    </button>
+                                  )}
+                                  {!isActive && onSaveProduct && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleReactivateProduct(prod)}
+                                      disabled={isBusy}
+                                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-medium text-emerald-800 cursor-pointer disabled:opacity-50"
+                                    >
+                                      <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                      <span>{isBusy ? 'Đang bật...' : 'Bán lại'}</span>
+                                    </button>
+                                  )}
+                                  {onDeleteProduct && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setDeleteProductTarget(prod)}
+                                      disabled={isBusy}
+                                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-xs font-medium text-red-700 cursor-pointer disabled:opacity-50"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                      <span>Xóa</span>
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </>
+          )}
+        </section>
+      )}
+
+      {/* Modal Thêm / Sửa Mã Gạch */}
+      {productModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4"
+          onClick={() => {
+            if (!savingProduct) setProductModalOpen(false);
+          }}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="product-modal-title"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSubmitProductForm}
+            className="bg-white rounded-xl max-w-xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 border border-slate-300"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 id="product-modal-title" className="font-bold text-slate-900">
+                {editingProduct ? (
+                  <>
+                    Sửa mã gạch <span className="font-mono">{editingProduct.sku}</span>
+                  </>
+                ) : (
+                  'Thêm mã gạch mới'
+                )}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!savingProduct) setProductModalOpen(false);
+                }}
+                aria-label="Đóng hộp thoại mã gạch"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {productFormError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+                <span>{productFormError}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label htmlFor="prod-sku" className="block font-medium text-slate-700">
+                  Mã gạch (SKU)
+                </label>
+                <input
+                  id="prod-sku"
+                  type="text"
+                  required
+                  value={formSku}
+                  onChange={(e) => setFormSku(e.target.value)}
+                  placeholder="Ví dụ: VGC-6060-CARRARA"
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-size" className="block font-medium text-slate-700">
+                  Kích thước (cm)
+                </label>
+                <input
+                  id="prod-size"
+                  type="text"
+                  required
+                  value={formSizeLabel}
+                  onChange={(e) => setFormSizeLabel(e.target.value)}
+                  placeholder="Ví dụ: 60x60, 80x80"
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label htmlFor="prod-name" className="block font-medium text-slate-700">
+                  Tên sản phẩm gạch
+                </label>
+                <input
+                  id="prod-name"
+                  type="text"
+                  required
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                  placeholder="Ví dụ: Gạch Porcelain Vân Đá Carrara Trắng"
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-material" className="block font-medium text-slate-700">
+                  Chất liệu
+                </label>
+                <input
+                  id="prod-material"
+                  type="text"
+                  required
+                  value={formMaterial}
+                  onChange={(e) => setFormMaterial(e.target.value)}
+                  placeholder="Porcelain / Granite / Ceramic"
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-surface" className="block font-medium text-slate-700">
+                  Bề mặt
+                </label>
+                <input
+                  id="prod-surface"
+                  type="text"
+                  required
+                  value={formSurface}
+                  onChange={(e) => setFormSurface(e.target.value)}
+                  placeholder="Men bóng / Men mờ / Nhám"
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-sqm" className="block font-medium text-slate-700">
+                  Diện tích mỗi thùng (m²)
+                </label>
+                <input
+                  id="prod-sqm"
+                  type="number"
+                  step="any"
+                  min="0.01"
+                  required
+                  value={formSqmPerBox}
+                  onChange={(e) => setFormSqmPerBox(e.target.value)}
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-pieces" className="block font-medium text-slate-700">
+                  Số viên mỗi thùng
+                </label>
+                <input
+                  id="prod-pieces"
+                  type="number"
+                  step={1}
+                  min={1}
+                  required
+                  value={formPiecesPerBox}
+                  onChange={(e) => setFormPiecesPerBox(e.target.value)}
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-weight" className="block font-medium text-slate-700">
+                  Khối lượng (kg/thùng)
+                </label>
+                <input
+                  id="prod-weight"
+                  type="number"
+                  step="any"
+                  min="0.1"
+                  required
+                  value={formWeightKgPerBox}
+                  onChange={(e) => setFormWeightKgPerBox(e.target.value)}
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-retail" className="block font-medium text-slate-700">
+                  Giá bán lẻ (đ/m²)
+                </label>
+                <input
+                  id="prod-retail"
+                  type="number"
+                  step={1}
+                  min={0}
+                  required
+                  value={formRetailPrice}
+                  onChange={(e) => setFormRetailPrice(e.target.value)}
+                  placeholder="245000"
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-contractor" className="block font-medium text-slate-700">
+                  Giá thợ / công trình (đ/m²)
+                </label>
+                <input
+                  id="prod-contractor"
+                  type="number"
+                  step={1}
+                  min={0}
+                  required
+                  value={formContractorPrice}
+                  onChange={(e) => setFormContractorPrice(e.target.value)}
+                  placeholder="225000"
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                />
+              </div>
+
+              {canImportCatalog && (
+                <div>
+                  <label htmlFor="prod-cost" className="block font-medium text-slate-700">
+                    Giá vốn nhập kho (đ/m²)
+                  </label>
+                  <input
+                    id="prod-cost"
+                    type="number"
+                    step={1}
+                    min={0}
+                    value={formCostPrice}
+                    onChange={(e) => setFormCostPrice(e.target.value)}
+                    placeholder="Để trống nếu chưa có"
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              )}
+            </div>
+
+            {editingProduct ? (
+              <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={formIsActive}
+                  onChange={(e) => setFormIsActive(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300"
+                />
+                <span className="font-medium">
+                  Đang mở bán (hiển thị trong danh sách tạo đơn hàng mới)
+                </span>
+              </label>
+            ) : (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2.5">
+                <div className="text-xs font-semibold text-slate-800">
+                  Lô tồn đầu kỳ (tùy chọn)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                  <div>
+                    <label htmlFor="prod-init-lot" className="block font-medium text-slate-600">
+                      Mã lô đầu kỳ
+                    </label>
+                    <input
+                      id="prod-init-lot"
+                      type="text"
+                      value={formInitialLotCode}
+                      onChange={(e) => setFormInitialLotCode(e.target.value)}
+                      placeholder="VD: LO-2612-A"
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="prod-init-shade" className="block font-medium text-slate-600">
+                      Tone màu (Shade)
+                    </label>
+                    <input
+                      id="prod-init-shade"
+                      type="text"
+                      value={formInitialShadeTone}
+                      onChange={(e) => setFormInitialShadeTone(e.target.value)}
+                      placeholder="VD: A1"
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="prod-init-qty" className="block font-medium text-slate-600">
+                      Số lượng (Thùng)
+                    </label>
+                    <input
+                      id="prod-init-qty"
+                      type="number"
+                      step={1}
+                      min={0}
+                      value={formInitialQty}
+                      onChange={(e) => setFormInitialQty(e.target.value)}
+                      placeholder="0"
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-mono tabular-nums"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setProductModalOpen(false)}
+                disabled={savingProduct}
+                className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={savingProduct}
+                className="min-h-[44px] px-5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-semibold cursor-pointer disabled:cursor-not-allowed"
+              >
+                {savingProduct
+                  ? 'Đang lưu mã gạch...'
+                  : editingProduct
+                    ? 'Lưu thay đổi'
+                    : 'Thêm mã gạch'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Xác nhận Xóa / Ngừng bán Mã Gạch */}
+      {deleteProductTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4"
+          onClick={() => {
+            if (!deletingProductId) setDeleteProductTarget(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-product-title"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl max-w-md w-full p-5 space-y-4 border border-slate-300"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-red-50 border border-red-200 flex items-center justify-center shrink-0">
+                  <Archive className="w-4 h-4 text-red-600" aria-hidden="true" />
+                </div>
+                <div>
+                  <h3 id="delete-product-title" className="font-bold text-slate-900">
+                    Xóa mã gạch <span className="font-mono">{deleteProductTarget.sku}</span>?
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">{deleteProductTarget.name}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!deletingProductId) setDeleteProductTarget(null);
+                }}
+                aria-label="Đóng hộp thoại xác nhận xóa"
+                className="min-h-[44px] min-w-[44px] -mt-2 -mr-2 flex items-center justify-center text-slate-500 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs text-slate-700 space-y-1.5">
+              <p>
+                Nếu mã gạch chưa phát sinh đơn hàng hoặc biến động kho, hệ thống sẽ{' '}
+                <strong>xóa vĩnh viễn</strong> khỏi danh mục.
+              </p>
+              <p>
+                Nếu mã gạch đã có lịch sử đơn hàng, xuất nhập kho hoặc kiểm kê, mã sẽ được chuyển
+                sang trạng thái <strong>Ngừng bán</strong> để bảo toàn doanh thu và công nợ cũ.
+              </p>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteProductTarget(null)}
+                disabled={Boolean(deletingProductId)}
+                className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-50"
+              >
+                Giữ lại
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteProduct}
+                disabled={Boolean(deletingProductId)}
+                className="min-h-[44px] px-4 rounded-lg bg-red-600 hover:bg-red-700 disabled:bg-red-300 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{deletingProductId ? 'Đang xử lý...' : 'Xác nhận Xóa'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

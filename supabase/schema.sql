@@ -2404,6 +2404,81 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
+-- L. Xóa hoặc ngừng kinh doanh mã gạch (an toàn khóa ngoại nếu đã có đơn hàng lịch sử)
+CREATE OR REPLACE FUNCTION public.delete_or_archive_tile_product(
+  p_product_id UUID,
+  p_actor_id UUID
+)
+RETURNS TEXT AS $$
+DECLARE
+  v_actor RECORD;
+  v_prod RECORD;
+  v_has_history BOOLEAN := false;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người thao tác';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới được xóa mã gạch';
+  END IF;
+
+  SELECT * INTO v_prod
+  FROM public.products
+  WHERE id = p_product_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy mã gạch cần xóa';
+  END IF;
+
+  SELECT (
+    EXISTS (SELECT 1 FROM public.order_items WHERE product_id = p_product_id)
+    OR EXISTS (SELECT 1 FROM public.inventory_transactions WHERE product_id = p_product_id)
+    OR EXISTS (SELECT 1 FROM public.return_records WHERE product_id = p_product_id)
+    OR EXISTS (SELECT 1 FROM public.adjustment_requests WHERE product_id = p_product_id)
+  ) INTO v_has_history;
+
+  IF v_has_history THEN
+    UPDATE public.products
+    SET is_active = false
+    WHERE id = p_product_id;
+
+    INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+    VALUES (
+      v_actor.branch_id,
+      p_actor_id,
+      'ARCHIVE_PRODUCT',
+      'products',
+      p_product_id,
+      jsonb_build_object('sku', v_prod.sku, 'is_active', false),
+      'Chuyển mã gạch ' || v_prod.sku || ' sang Ngừng bán (đã có lịch sử đơn/kho)'
+    );
+
+    RETURN 'archived';
+  END IF;
+
+  DELETE FROM public.products WHERE id = p_product_id;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, old_data, reason)
+  VALUES (
+    v_actor.branch_id,
+    p_actor_id,
+    'DELETE_PRODUCT',
+    'products',
+    p_product_id,
+    jsonb_build_object('sku', v_prod.sku, 'name', v_prod.name),
+    'Xóa vĩnh viễn mã gạch ' || v_prod.sku
+  );
+
+  RETURN 'deleted';
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
 -- Phân quyền EXECUTE cho RPCs
 REVOKE ALL ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) TO authenticated, service_role;
@@ -2443,6 +2518,9 @@ GRANT EXECUTE ON FUNCTION public.warehouse_stocktake_adjust(UUID, UUID, INTEGER,
 
 REVOKE ALL ON FUNCTION public.setup_or_update_branch(UUID, UUID, TEXT, TEXT, TEXT, TEXT, NUMERIC) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.setup_or_update_branch(UUID, UUID, TEXT, TEXT, TEXT, TEXT, NUMERIC) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.delete_or_archive_tile_product(UUID, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.delete_or_archive_tile_product(UUID, UUID) TO authenticated, service_role;
 
 -- ============================================================================
 -- 18. ROW LEVEL SECURITY (RLS) - MA TRẬN PHÂN QUYỀN TẠI TẦNG DATABASE

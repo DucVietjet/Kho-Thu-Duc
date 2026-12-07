@@ -21,6 +21,7 @@ import {
   collectCustomerDebtRpc,
   createAdjustmentRequest,
   createOrderRpc,
+  deleteOrArchiveProductRpc,
   driverAcceptOrderRpc,
   driverConfirmDeliveryRpc,
   exportOrderRpc,
@@ -29,6 +30,7 @@ import {
   fetchCurrentUserProfile,
   formatSupabaseError,
   recordOperatingExpenseRpc,
+  saveTileProduct,
   setupOrUpdateBranchRpc,
   type StaffProfilePatch,
   updateStaffProfile,
@@ -41,7 +43,7 @@ import SalesOrderWorkspace, {
   type CreateSalesOrderPayload,
 } from '@/components/SalesOrderWorkspace';
 import DebtWorkspace, { type CollectDebtPayload } from '@/components/DebtWorkspace';
-import WarehouseWorkspace from '@/components/WarehouseWorkspace';
+import WarehouseWorkspace, { type SaveWarehouseProductPayload } from '@/components/WarehouseWorkspace';
 import DriverPodWorkspace, {
   type DriverPodConfirmPayload,
 } from '@/components/DriverPodWorkspace';
@@ -971,6 +973,46 @@ export default function BranchOperationsApp() {
     );
   };
 
+  const handleSaveProduct = async (payload: SaveWarehouseProductPayload) => {
+    const saved = await saveTileProduct({
+      branchId: currentUser.branch_id,
+      actorId: currentUser.id,
+      productId: payload.productId,
+      sku: payload.sku,
+      name: payload.name,
+      size_label: payload.size_label,
+      material: payload.material,
+      surface: payload.surface,
+      sqm_per_box: payload.sqm_per_box,
+      pieces_per_box: payload.pieces_per_box,
+      weight_kg_per_box: payload.weight_kg_per_box,
+      retail_price: payload.retail_price,
+      contractor_price: payload.contractor_price,
+      cost_price: payload.cost_price,
+      is_active: payload.is_active,
+      initialLotCode: payload.initialLotCode,
+      initialShadeTone: payload.initialShadeTone,
+      initialQty: payload.initialQty,
+    });
+    await refreshAfterMutation(
+      payload.productId
+        ? `Đã cập nhật mã gạch ${saved.sku}.`
+        : `Đã thêm mã gạch mới ${saved.sku}.`
+    );
+  };
+
+  const handleDeleteProduct = async (productId: string) => {
+    const target = products.find((p) => p.id === productId);
+    const skuLabel = target?.sku || productId;
+    const outcome = await deleteOrArchiveProductRpc(productId, currentUser.id);
+    await refreshAfterMutation(
+      outcome === 'deleted'
+        ? `Đã xóa vĩnh viễn mã gạch ${skuLabel}.`
+        : `Mã gạch ${skuLabel} đã có lịch sử giao dịch nên được chuyển sang Ngừng bán.`
+    );
+    return outcome;
+  };
+
   const handleDriverAcceptOrder = async (orderId: string) => {
     await driverAcceptOrderRpc(orderId, currentUser.id);
     await refreshAfterMutation('Đã nhận đơn đi giao.');
@@ -1314,6 +1356,8 @@ export default function BranchOperationsApp() {
             onConfirmExport={handleWarehouseExport}
             onImportStock={handleImportStock}
             onStocktakeAdjust={handleStocktakeAdjust}
+            onSaveProduct={isManager ? handleSaveProduct : undefined}
+            onDeleteProduct={isManager ? handleDeleteProduct : undefined}
             onOpenImportModal={() => openImportForMode('products')}
             onOpenQrScanner={() => setQrScannerOpen(true)}
             onOpenQrLabel={handleOpenQrLabel}

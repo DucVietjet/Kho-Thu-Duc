@@ -1686,3 +1686,110 @@ export async function setupOrUpdateBranchRpc(
   throwIfError(error, 'Không thể lưu thông tin chi nhánh');
   throw new Error('Không nhận được mã chi nhánh sau khi lưu.');
 }
+
+export interface SaveTileProductInput {
+  branchId: string;
+  actorId: string;
+  productId?: string;
+  sku: string;
+  name: string;
+  size_label: string;
+  material: string;
+  surface: string;
+  sqm_per_box: number;
+  pieces_per_box: number;
+  weight_kg_per_box: number;
+  retail_price: number;
+  contractor_price: number;
+  cost_price?: number;
+  is_active?: boolean;
+  initialLotCode?: string;
+  initialShadeTone?: string;
+  initialQty?: number;
+}
+
+export async function saveTileProduct(input: SaveTileProductInput): Promise<TileProduct> {
+  const cleanSku = input.sku.trim().toUpperCase();
+  const cleanName = input.name.trim();
+  const cleanSize = input.size_label.trim();
+  if (!cleanSku || !cleanName || !cleanSize) {
+    throw new Error('Vui lòng nhập đầy đủ Mã SKU, Tên gạch và Kích thước.');
+  }
+
+  const savedProducts = await bulkUpsertProducts([
+    {
+      sku: cleanSku,
+      name: cleanName,
+      size_label: cleanSize,
+      material: input.material.trim() || 'Porcelain',
+      surface: input.surface.trim() || 'Bóng kiếng',
+      sqm_per_box: input.sqm_per_box,
+      pieces_per_box: Math.max(1, Math.trunc(input.pieces_per_box)),
+      weight_kg_per_box: input.weight_kg_per_box,
+      retail_price: input.retail_price,
+      contractor_price: input.contractor_price,
+      ...(input.cost_price !== undefined ? { cost_price: input.cost_price } : {}),
+      is_active: input.is_active ?? true,
+    },
+  ]);
+
+  const saved = savedProducts[0];
+  if (!saved) {
+    throw new Error('Không nhận được dữ liệu mã gạch sau khi lưu.');
+  }
+
+  const cleanLot = input.initialLotCode?.trim().toUpperCase();
+  if (cleanLot) {
+    const qty = Math.max(0, Math.trunc(input.initialQty ?? 0));
+    await bulkImportTileLotsRpc(
+      input.branchId,
+      qty > 0 ? 'add' : 'overwrite',
+      [
+        {
+          product_id: saved.id,
+          lot_code: cleanLot,
+          shade_tone: input.initialShadeTone?.trim() || 'Tone S1 / Cal 01',
+          qty,
+        },
+      ],
+      input.actorId,
+      `Khởi tạo lô ${cleanLot} khi thêm mã gạch ${cleanSku}`,
+      'import_purchase'
+    );
+  }
+
+  return saved;
+}
+
+export async function deleteOrArchiveProductRpc(
+  productId: string,
+  actorId: string
+): Promise<'deleted' | 'archived'> {
+  const supabase = createClient();
+  const { data, error } = await supabase.rpc('delete_or_archive_tile_product', {
+    p_product_id: productId,
+    p_actor_id: actorId,
+  });
+
+  if (!error && (data === 'deleted' || data === 'archived')) {
+    return data;
+  }
+
+  // Fallback nếu SQL chưa chạy bản RPC mới
+  if (error && (error.code === 'PGRST202' || error.message?.includes('delete_or_archive_tile_product'))) {
+    const { error: delErr } = await supabase.from('products').delete().eq('id', productId);
+    if (!delErr) return 'deleted';
+    if (delErr.code === '23503') {
+      const { error: archErr } = await supabase
+        .from('products')
+        .update({ is_active: false })
+        .eq('id', productId);
+      throwIfError(archErr, 'Không thể ngừng bán mã gạch này');
+      return 'archived';
+    }
+    throwIfError(delErr, 'Không thể xóa mã gạch');
+  }
+
+  throwIfError(error, 'Không thể xóa mã gạch');
+  return 'deleted';
+}
