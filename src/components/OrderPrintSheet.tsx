@@ -413,7 +413,8 @@ export default function OrderPrintSheet({
                 <div>
                   <span className="text-slate-500">Tài xế giao hàng: </span>
                   <span className="font-medium text-slate-900">
-                    {order.driver_name || 'Chưa phân công'}
+                    {order.driver_name ||
+                      (order.status === 'dispatched' ? 'Tài xế tự nhận đơn' : 'Chưa phân công')}
                   </span>
                 </div>
                 {order.notes && (

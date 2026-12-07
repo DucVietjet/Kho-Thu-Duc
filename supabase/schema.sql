@@ -1018,21 +1018,23 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
--- B. Thủ kho xác nhận xuất kho & chỉ định tài xế -> Trừ kho, giải phóng reserved, cộng công nợ
+-- B. Thủ kho xác nhận xuất kho & chỉ định tài xế (hoặc để mở cho tài xế tự nhận đơn) -> Trừ kho, giải phóng reserved, cộng công nợ
 DROP FUNCTION IF EXISTS public.confirm_warehouse_export(UUID, UUID);
 CREATE OR REPLACE FUNCTION public.confirm_warehouse_export(
   p_order_id UUID,
   p_actor_id UUID,
-  p_driver_id UUID
+  p_driver_id UUID DEFAULT NULL
 )
 RETURNS VOID AS $$
 DECLARE
   v_actor RECORD;
   v_driver RECORD;
+  v_has_driver BOOLEAN := false;
   v_order RECORD;
   v_item RECORD;
   v_lot RECORD;
   v_unpaid NUMERIC(15, 2) := 0;
+  v_tx_note_suffix TEXT := '';
 BEGIN
   IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
     RAISE EXCEPTION 'Không khớp danh tính người xuất kho';
@@ -1063,19 +1065,23 @@ BEGIN
     RAISE EXCEPTION 'Đơn hàng không ở trạng thái Chờ xuất kho';
   END IF;
 
-  IF p_driver_id IS NULL THEN
-    RAISE EXCEPTION 'Vui lòng chỉ định tài xế giao hàng';
-  END IF;
+  IF p_driver_id IS NOT NULL THEN
+    SELECT * INTO v_driver
+    FROM public.user_profiles
+    WHERE id = p_driver_id
+      AND branch_id = v_order.branch_id
+      AND role::text IN ('driver', 'sales', 'branch_manager')
+      AND is_active = true;
 
-  SELECT * INTO v_driver
-  FROM public.user_profiles
-  WHERE id = p_driver_id
-    AND branch_id = v_order.branch_id
-    AND role::text IN ('driver', 'sales', 'branch_manager')
-    AND is_active = true;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Tài xế được chỉ định không hợp lệ hoặc đã ngưng hoạt động';
+    END IF;
 
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Tài xế được chỉ định không hợp lệ hoặc đã ngưng hoạt động';
+    v_has_driver := true;
+    v_tx_note_suffix := ' giao tài xế ' || v_driver.full_name;
+  ELSE
+    v_has_driver := false;
+    v_tx_note_suffix := ' (Mở cho tài xế tự nhận đơn)';
   END IF;
 
   FOR v_item IN
@@ -1114,14 +1120,14 @@ BEGIN
       'export_sale',
       -v_item.qty_boxes,
       p_actor_id,
-      'Xuất kho đơn ' || v_order.order_code || ' giao tài xế ' || v_driver.full_name
+      'Xuất kho đơn ' || v_order.order_code || v_tx_note_suffix
     );
   END LOOP;
 
   UPDATE public.orders
   SET status = 'dispatched',
-      driver_id = p_driver_id,
-      assigned_at = now(),
+      driver_id = CASE WHEN v_has_driver THEN p_driver_id ELSE NULL END,
+      assigned_at = CASE WHEN v_has_driver THEN now() ELSE NULL END,
       updated_at = now()
   WHERE id = p_order_id;
 
@@ -1141,13 +1147,21 @@ BEGIN
     'WAREHOUSE_EXPORT',
     'orders',
     p_order_id,
-    jsonb_build_object('status', 'dispatched', 'driver_id', p_driver_id, 'debt_added', v_unpaid),
-    'Thủ kho xác nhận xuất kho & chỉ định tài xế ' || v_driver.full_name
+    jsonb_build_object(
+      'status', 'dispatched',
+      'driver_id', CASE WHEN v_has_driver THEN p_driver_id ELSE NULL END,
+      'dispatch_mode', CASE WHEN v_has_driver THEN 'assigned' ELSE 'self_claim' END,
+      'debt_added', v_unpaid
+    ),
+    CASE
+      WHEN v_has_driver THEN 'Thủ kho xác nhận xuất kho & chỉ định tài xế ' || v_driver.full_name
+      ELSE 'Thủ kho xác nhận xuất kho — Mở cho tài xế tự nhận đơn'
+    END
   );
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
--- C. Tài xế bấm nhận đơn đi giao (dispatched -> in_transit)
+-- C. Tài xế bấm nhận đơn đi giao (hỗ trợ cả đơn được chỉ định lẫn đơn mở tự nhận)
 CREATE OR REPLACE FUNCTION public.driver_accept_order(
   p_order_id UUID,
   p_driver_id UUID
@@ -1156,6 +1170,7 @@ RETURNS VOID AS $$
 DECLARE
   v_driver RECORD;
   v_order RECORD;
+  v_was_unassigned BOOLEAN := false;
 BEGIN
   IF auth.uid() IS NOT NULL AND p_driver_id IS DISTINCT FROM auth.uid() THEN
     RAISE EXCEPTION 'Không khớp danh tính tài xế';
@@ -1178,17 +1193,26 @@ BEGIN
     RAISE EXCEPTION 'Không tìm thấy đơn hàng';
   END IF;
 
-  IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id
-     OR (v_driver.role::text NOT IN ('branch_manager', 'sales') AND v_order.driver_id IS DISTINCT FROM p_driver_id) THEN
-    RAISE EXCEPTION 'Đơn hàng không được giao cho tài xế này';
+  IF v_order.branch_id IS DISTINCT FROM v_driver.branch_id THEN
+    RAISE EXCEPTION 'Đơn hàng không thuộc chi nhánh của bạn';
   END IF;
 
   IF v_order.status::text <> 'dispatched' THEN
-    RAISE EXCEPTION 'Chỉ nhận được đơn hàng đang ở trạng thái Chờ tài xế nhận';
+    RAISE EXCEPTION 'Đơn hàng đã có tài xế khác nhận hoặc không ở trạng thái Chờ tài xế nhận';
+  END IF;
+
+  v_was_unassigned := (v_order.driver_id IS NULL);
+
+  IF NOT v_was_unassigned
+     AND v_order.driver_id IS DISTINCT FROM p_driver_id
+     AND v_driver.role::text NOT IN ('branch_manager', 'sales') THEN
+    RAISE EXCEPTION 'Đơn hàng này đã được chỉ định cho tài xế khác';
   END IF;
 
   UPDATE public.orders
   SET status = ('in_transit')::text::order_status,
+      driver_id = COALESCE(driver_id, p_driver_id),
+      assigned_at = COALESCE(assigned_at, now()),
       picked_up_at = now(),
       updated_at = now()
   WHERE id = p_order_id;
@@ -1200,8 +1224,16 @@ BEGIN
     'DRIVER_ACCEPT_ORDER',
     'orders',
     p_order_id,
-    jsonb_build_object('status', 'in_transit', 'picked_up_at', now()),
-    'Tài xế ' || v_driver.full_name || ' đã nhận đơn đi giao'
+    jsonb_build_object(
+      'status', 'in_transit',
+      'driver_id', COALESCE(v_order.driver_id, p_driver_id),
+      'self_claimed', v_was_unassigned,
+      'picked_up_at', now()
+    ),
+    'Tài xế ' || v_driver.full_name || CASE
+      WHEN v_was_unassigned THEN ' đã tự nhận đơn đi giao'
+      ELSE ' đã nhận đơn đi giao'
+    END
   );
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
@@ -3841,7 +3873,10 @@ CREATE POLICY "Driver reads assigned branch orders"
   USING (
     public.current_user_role() = 'driver'
     AND branch_id = public.current_user_branch_id()
-    AND driver_id = auth.uid()
+    AND (
+      driver_id = auth.uid()
+      OR (status::text = 'dispatched' AND driver_id IS NULL)
+    )
   );
 
 CREATE POLICY "Manager manages branch order_items"
@@ -3939,7 +3974,10 @@ CREATE POLICY "Driver reads assigned order_items"
       SELECT 1 FROM public.orders o
       WHERE o.id = order_items.order_id
         AND o.branch_id = public.current_user_branch_id()
-        AND o.driver_id = auth.uid()
+        AND (
+          o.driver_id = auth.uid()
+          OR (o.status::text = 'dispatched' AND o.driver_id IS NULL)
+        )
     )
   );
 

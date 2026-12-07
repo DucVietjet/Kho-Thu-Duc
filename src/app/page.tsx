@@ -936,12 +936,14 @@ export default function BranchOperationsApp() {
     );
   };
 
-  const handleWarehouseExport = async (orderId: string, driverId: string) => {
+  const handleWarehouseExport = async (orderId: string, driverId: string | null) => {
     await exportOrderRpc(orderId, currentUser.id, driverId);
     const ord = orders.find((o) => o.id === orderId);
-    const drv = drivers.find((d) => d.id === driverId);
+    const drv = driverId ? drivers.find((d) => d.id === driverId) : undefined;
     await refreshAfterMutation(
-      `Đã xuất kho đơn ${ord?.order_code || ''} và giao cho tài xế ${drv?.full_name || ''}.`
+      driverId
+        ? `Đã xuất kho đơn ${ord?.order_code || ''} và giao cho tài xế ${drv?.full_name || ''}.`
+        : `Đã xuất kho đơn ${ord?.order_code || ''} — Mở cho tài xế tự nhận đơn.`
     );
   };
 
@@ -1106,8 +1108,13 @@ export default function BranchOperationsApp() {
   };
 
   const handleDriverAcceptOrder = async (orderId: string) => {
+    const targetOrder = orders.find((o) => o.id === orderId);
     await driverAcceptOrderRpc(orderId, currentUser.id);
-    await refreshAfterMutation('Đã nhận đơn đi giao.');
+    await refreshAfterMutation(
+      targetOrder && !targetOrder.driver_id
+        ? `Đã tự nhận đơn ${targetOrder.order_code} đi giao.`
+        : `Đã nhận đơn ${targetOrder?.order_code || ''} đi giao.`
+    );
   };
 
   const handleDriverPod = async (orderId: string, payload: DriverPodConfirmPayload) => {

@@ -617,6 +617,35 @@ function InTransitPodPanel({
   );
 }
 
+function buildPendingOrderMeta(
+  order: Order,
+  currentUserId: string,
+  currentUserActiveLoadKg: number,
+  currentUserCapacityKg: number,
+  isDriverRole: boolean
+) {
+  const isOpenOrder = !order.driver_id;
+  const projectedLoadKg = isOpenOrder
+    ? currentUserActiveLoadKg + Math.max(0, order.total_weight_kg || 0)
+    : currentUserActiveLoadKg;
+  const wouldExceedCapacity =
+    isOpenOrder && isDriverRole && projectedLoadKg > currentUserCapacityKg;
+  const assignmentLabel = isOpenOrder
+    ? 'Đơn mở · Tự nhận'
+    : order.driver_id === currentUserId
+      ? 'Giao cho bạn'
+      : `Chỉ định: ${order.driver_name || 'Tài xế chi nhánh'}`;
+
+  return {
+    remainingCod: getRemainingCod(order),
+    isOpenOrder,
+    projectedLoadKg,
+    wouldExceedCapacity,
+    assignmentLabel,
+    acceptButtonLabel: isOpenOrder ? 'Tự nhận đơn đi giao' : 'Nhận đơn đi giao',
+  };
+}
+
 export default function DriverPodWorkspace({
   currentUser,
   orders,
@@ -627,6 +656,7 @@ export default function DriverPodWorkspace({
 }: DriverPodWorkspaceProps) {
   const [subTab, setSubTab] = useState<DriverSubTab>('pending_accept');
   const [driverFilter, setDriverFilter] = useState<string>('all');
+  const [pendingScopeFilter, setPendingScopeFilter] = useState<'all' | 'self_claim' | 'assigned'>('all');
   const [selectedInTransitId, setSelectedInTransitId] = useState<string>('');
   const [acceptingOrderId, setAcceptingOrderId] = useState<string | null>(null);
   const [submittingOrderId, setSubmittingOrderId] = useState<string | null>(null);
@@ -686,18 +716,56 @@ export default function DriverPodWorkspace({
 
   const scopedOrders = useMemo(() => {
     if (isStrictDriver) {
-      return orders.filter((o) => o.driver_id === currentUser.id);
+      return orders.filter(
+        (o) => o.driver_id === currentUser.id || (o.status === 'dispatched' && !o.driver_id)
+      );
     }
     if (driverFilter === 'all') {
       return orders;
     }
+    if (driverFilter === '__unassigned__') {
+      return orders.filter((o) => o.status === 'dispatched' && !o.driver_id);
+    }
     return orders.filter((o) => o.driver_id === driverFilter);
   }, [isStrictDriver, orders, currentUser.id, driverFilter]);
+
+  const currentUserActiveLoadKg = useMemo(
+    () =>
+      orders.reduce((sum, o) => {
+        if (
+          o.driver_id === currentUser.id &&
+          (o.status === 'dispatched' || o.status === 'in_transit')
+        ) {
+          return sum + Math.max(0, o.total_weight_kg || 0);
+        }
+        return sum;
+      }, 0),
+    [orders, currentUser.id]
+  );
+
+  const currentUserCapacityKg =
+    currentUser.vehicle_capacity_kg && currentUser.vehicle_capacity_kg > 0
+      ? currentUser.vehicle_capacity_kg
+      : 1500;
 
   const pendingAcceptOrders = useMemo(
     () => scopedOrders.filter((o) => o.status === 'dispatched'),
     [scopedOrders]
   );
+  const openSelfClaimCount = useMemo(
+    () => pendingAcceptOrders.filter((o) => !o.driver_id).length,
+    [pendingAcceptOrders]
+  );
+  const assignedPendingCount = pendingAcceptOrders.length - openSelfClaimCount;
+  const displayedPendingOrders = useMemo(() => {
+    if (pendingScopeFilter === 'self_claim') {
+      return pendingAcceptOrders.filter((o) => !o.driver_id);
+    }
+    if (pendingScopeFilter === 'assigned') {
+      return pendingAcceptOrders.filter((o) => Boolean(o.driver_id));
+    }
+    return pendingAcceptOrders;
+  }, [pendingAcceptOrders, pendingScopeFilter]);
   const inTransitOrders = useMemo(
     () => scopedOrders.filter((o) => o.status === 'in_transit'),
     [scopedOrders]
@@ -874,13 +942,17 @@ export default function DriverPodWorkspace({
               </h2>
               <p className="text-xs text-slate-500">
                 {isDriverRole
-                  ? `Tài xế phụ trách: ${currentUser.full_name}`
+                  ? `Tài xế phụ trách: ${currentUser.full_name}${
+                      currentUser.vehicle_plate ? ` · Xe ${currentUser.vehicle_plate}` : ''
+                    } (${new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 1 }).format(
+                      currentUserActiveLoadKg
+                    )} / ${new Intl.NumberFormat('vi-VN').format(currentUserCapacityKg)} kg)`
                   : 'Theo dõi toàn bộ chuyến giao hàng và ảnh xác nhận POD theo từng tài xế'}
               </p>
             </div>
           </div>
 
-          {!isDriverRole && (
+          {!isStrictDriver && (
             <div className="w-full md:w-72">
               <label
                 htmlFor="driver-scope-filter"
@@ -894,7 +966,8 @@ export default function DriverPodWorkspace({
                 onChange={(e) => setDriverFilter(e.target.value)}
                 className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 cursor-pointer"
               >
-                <option value="all">Tất cả tài xế</option>
+                <option value="all">Tất cả tài xế & đơn mở</option>
+                <option value="__unassigned__">Đơn mở (Chờ tài xế tự nhận)</option>
                 {driverFilterOptions.map((d) => (
                   <option key={d.id} value={d.id}>
                     {d.fullName}
@@ -991,21 +1064,74 @@ export default function DriverPodWorkspace({
       {/* TAB 1: CHỜ NHẬN (dispatched) */}
       {subTab === 'pending_accept' && (
         <section aria-label="Đơn hàng chờ tài xế nhận" className="space-y-3">
-          {pendingAcceptOrders.length === 0 ? (
+          {openSelfClaimCount > 0 && (
+            <div className="bg-white rounded-xl border border-[#99E2F3] p-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-700">
+                Có{' '}
+                <strong className="font-mono text-[#0E7490]">{openSelfClaimCount}</strong> đơn mở
+                đã xuất kho đang chờ tài xế tự nhận đi giao.
+              </div>
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Lọc đơn chờ nhận">
+                <button
+                  type="button"
+                  onClick={() => setPendingScopeFilter('all')}
+                  className={`min-h-[36px] px-3 rounded-lg border text-xs font-semibold cursor-pointer ${
+                    pendingScopeFilter === 'all'
+                      ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  Tất cả ({pendingAcceptOrders.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingScopeFilter('self_claim')}
+                  className={`min-h-[36px] px-3 rounded-lg border text-xs font-semibold cursor-pointer ${
+                    pendingScopeFilter === 'self_claim'
+                      ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  Đơn mở · Tự nhận ({openSelfClaimCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingScopeFilter('assigned')}
+                  className={`min-h-[36px] px-3 rounded-lg border text-xs font-semibold cursor-pointer ${
+                    pendingScopeFilter === 'assigned'
+                      ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  Được giao ({assignedPendingCount})
+                </button>
+              </div>
+            </div>
+          )}
+
+          {displayedPendingOrders.length === 0 ? (
             <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-              Không có đơn hàng nào đang chờ tài xế nhận.
+              Không có đơn hàng nào phù hợp trong mục Chờ nhận.
             </div>
           ) : (
             <>
               {/* Mobile Card View (< 768px) */}
               <div className="md:hidden space-y-3">
-                {pendingAcceptOrders.map((ord) => {
-                  const remainingCod = getRemainingCod(ord);
+                {displayedPendingOrders.map((ord) => {
                   const isAccepting = acceptingOrderId === ord.id;
+                  const meta = buildPendingOrderMeta(
+                    ord,
+                    currentUser.id,
+                    currentUserActiveLoadKg,
+                    currentUserCapacityKg,
+                    isDriverRole
+                  );
                   return (
                     <article
                       key={ord.id}
-                      className="bg-white rounded-xl border border-slate-200 p-4 space-y-3"
+                      className={`bg-white rounded-xl border p-4 space-y-3 ${
+                        meta.isOpenOrder ? 'border-[#99E2F3]' : 'border-slate-200'
+                      }`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div>
@@ -1013,16 +1139,22 @@ export default function DriverPodWorkspace({
                             <span className="font-bold font-mono tabular-nums text-slate-900">
                               {ord.order_code}
                             </span>
-                            <span className="px-2 py-0.5 rounded border border-blue-200 bg-blue-50 text-blue-800 text-xs font-medium">
-                              {ORDER_STATUS_LABELS[ord.status]}
-                            </span>
+                            {meta.isOpenOrder ? (
+                              <span className="px-2 py-0.5 rounded border border-[#99E2F3] bg-[#ECFBFE] text-[#0E7490] text-xs font-semibold">
+                                {meta.assignmentLabel}
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded border border-blue-200 bg-blue-50 text-blue-800 text-xs font-medium">
+                                {ORDER_STATUS_LABELS[ord.status]}
+                              </span>
+                            )}
                           </div>
                           <div className="text-sm font-semibold text-slate-900 mt-1">
                             {ord.customer_name}
                           </div>
-                          {!isDriverRole && ord.driver_name && (
+                          {!meta.isOpenOrder && ord.driver_name && (
                             <div className="text-xs text-slate-500 mt-0.5">
-                              Tài xế: {ord.driver_name}
+                              {meta.assignmentLabel}
                             </div>
                           )}
                         </div>
@@ -1044,10 +1176,23 @@ export default function DriverPodWorkspace({
                         Hàng giao: {buildItemsSummary(ord, productsById)}
                       </div>
 
+                      {meta.wouldExceedCapacity && (
+                        <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 flex items-start gap-1.5">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" aria-hidden="true" />
+                          <span>
+                            Nếu tự nhận đơn này, tổng tải lên{' '}
+                            <strong className="font-mono tabular-nums">
+                              {formatWeightKg(meta.projectedLoadKg)}
+                            </strong>{' '}
+                            (vượt định mức {formatWeightKg(currentUserCapacityKg)}).
+                          </span>
+                        </div>
+                      )}
+
                       <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 flex items-center justify-between gap-2">
                         <span className="text-xs text-slate-600">Cần thu hộ (COD)</span>
                         <span className="text-sm font-bold font-mono tabular-nums text-slate-900">
-                          {formatVND(remainingCod)}
+                          {formatVND(meta.remainingCod)}
                         </span>
                       </div>
 
@@ -1058,14 +1203,20 @@ export default function DriverPodWorkspace({
                             type="button"
                             onClick={() => handleAccept(ord)}
                             disabled={isAccepting}
-                            className="flex-1 min-h-[44px] px-4 rounded-lg bg-[#059669] hover:bg-emerald-700 disabled:bg-slate-300 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 transition-colors duration-150 cursor-pointer disabled:cursor-not-allowed"
+                            className={`flex-1 min-h-[44px] px-4 rounded-lg disabled:bg-slate-300 font-semibold text-sm inline-flex items-center justify-center gap-2 transition-colors duration-150 cursor-pointer disabled:cursor-not-allowed ${
+                              meta.isOpenOrder
+                                ? 'bg-[#31C3E3] hover:bg-[#22B2D3] text-slate-950'
+                                : 'bg-[#059669] hover:bg-emerald-700 text-white'
+                            }`}
                           >
                             <Truck className="w-4 h-4 shrink-0" aria-hidden="true" />
-                            <span>{isAccepting ? 'Đang nhận đơn...' : 'Nhận đơn đi giao'}</span>
+                            <span>
+                              {isAccepting ? 'Đang nhận đơn...' : meta.acceptButtonLabel}
+                            </span>
                           </button>
                         ) : (
                           <span className="flex-1 text-right text-xs text-slate-500">
-                            Chờ tài xế nhận đơn
+                            {meta.isOpenOrder ? 'Chờ tài xế tự nhận' : 'Chờ tài xế nhận đơn'}
                           </span>
                         )}
                       </div>
@@ -1080,7 +1231,7 @@ export default function DriverPodWorkspace({
                   <table className="w-full text-left border-collapse text-sm">
                     <thead>
                       <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                        <th className="py-3 px-4">Mã đơn & Tài xế</th>
+                        <th className="py-3 px-4">Mã đơn & Hình thức</th>
                         <th className="py-3 px-4">Khách hàng & Địa chỉ giao</th>
                         <th className="py-3 px-4">Chi tiết gạch</th>
                         <th className="py-3 px-4 text-right">Khối lượng</th>
@@ -1089,18 +1240,28 @@ export default function DriverPodWorkspace({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
-                      {pendingAcceptOrders.map((ord) => {
-                        const remainingCod = getRemainingCod(ord);
+                      {displayedPendingOrders.map((ord) => {
                         const isAccepting = acceptingOrderId === ord.id;
+                        const meta = buildPendingOrderMeta(
+                          ord,
+                          currentUser.id,
+                          currentUserActiveLoadKg,
+                          currentUserCapacityKg,
+                          isDriverRole
+                        );
                         return (
                           <tr key={ord.id} className="align-top hover:bg-slate-50/60">
                             <td className="py-3.5 px-4 space-y-1">
                               <div className="font-bold font-mono tabular-nums text-slate-900">
                                 {ord.order_code}
                               </div>
-                              <div className="text-xs text-slate-600">
-                                {ord.driver_name || 'Chưa gán tài xế'}
-                              </div>
+                              {meta.isOpenOrder ? (
+                                <span className="inline-flex px-2 py-0.5 rounded border border-[#99E2F3] bg-[#ECFBFE] text-[#0E7490] text-xs font-semibold">
+                                  {meta.assignmentLabel}
+                                </span>
+                              ) : (
+                                <div className="text-xs text-slate-600">{meta.assignmentLabel}</div>
+                              )}
                             </td>
                             <td className="py-3.5 px-4 space-y-1.5">
                               <div className="font-medium text-slate-900">{ord.customer_name}</div>
@@ -1109,14 +1270,20 @@ export default function DriverPodWorkspace({
                                 <PhoneCallLink phone={ord.customer_phone} />
                               </div>
                             </td>
-                            <td className="py-3.5 px-4 text-xs text-slate-600">
-                              {buildItemsSummary(ord, productsById)}
+                            <td className="py-3.5 px-4 text-xs text-slate-600 space-y-1">
+                              <div>{buildItemsSummary(ord, productsById)}</div>
+                              {meta.wouldExceedCapacity && (
+                                <div className="text-amber-700 font-medium">
+                                  Lưu ý: Tổng tải lên {formatWeightKg(meta.projectedLoadKg)} /{' '}
+                                  {formatWeightKg(currentUserCapacityKg)}
+                                </div>
+                              )}
                             </td>
                             <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-800 whitespace-nowrap">
                               {formatWeightKg(ord.total_weight_kg)}
                             </td>
                             <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
-                              {formatVND(remainingCod)}
+                              {formatVND(meta.remainingCod)}
                             </td>
                             <td className="py-3.5 px-4 text-right whitespace-nowrap">
                               {isDriverRole ? (
@@ -1124,15 +1291,21 @@ export default function DriverPodWorkspace({
                                   type="button"
                                   onClick={() => handleAccept(ord)}
                                   disabled={isAccepting}
-                                  className="min-h-[44px] px-4 rounded-lg bg-[#059669] hover:bg-emerald-700 disabled:bg-slate-300 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                                  className={`min-h-[44px] px-4 rounded-lg disabled:bg-slate-300 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed ${
+                                    meta.isOpenOrder
+                                      ? 'bg-[#31C3E3] hover:bg-[#22B2D3] text-slate-950'
+                                      : 'bg-[#059669] hover:bg-emerald-700 text-white'
+                                  }`}
                                 >
                                   <Truck className="w-4 h-4 shrink-0" aria-hidden="true" />
                                   <span>
-                                    {isAccepting ? 'Đang nhận...' : 'Nhận đơn đi giao'}
+                                    {isAccepting ? 'Đang nhận...' : meta.acceptButtonLabel}
                                   </span>
                                 </button>
                               ) : (
-                                <span className="text-xs text-slate-500">Chờ tài xế nhận</span>
+                                <span className="text-xs text-slate-500">
+                                  {meta.isOpenOrder ? 'Chờ tài xế tự nhận' : 'Chờ tài xế nhận'}
+                                </span>
                               )}
                             </td>
                           </tr>

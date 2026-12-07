@@ -59,6 +59,8 @@ export interface SaveWarehouseProductPayload {
   initialQty?: number;
 }
 
+export const SELF_CLAIM_DRIVER_VALUE = '__SELF_CLAIM__';
+
 interface WarehouseWorkspaceProps {
   products: TileProduct[];
   lots: TileLot[];
@@ -68,7 +70,7 @@ interface WarehouseWorkspaceProps {
   activeDriverLoads: Record<string, number>;
   canImportCatalog?: boolean;
   readOnlyInventory?: boolean;
-  onConfirmExport: (orderId: string, driverId: string) => Promise<void> | void;
+  onConfirmExport: (orderId: string, driverId: string | null) => Promise<void> | void;
   onImportStock: (
     lotId: string,
     qtyBoxes: number,
@@ -192,7 +194,9 @@ function DriverDispatchPanel({
   onConfirmExport,
   selectId,
 }: DriverDispatchPanelProps) {
-  const selectedDriver = selectedDriverId ? driversById.get(selectedDriverId) : undefined;
+  const isSelfClaim = selectedDriverId === SELF_CLAIM_DRIVER_VALUE;
+  const selectedDriver =
+    !isSelfClaim && selectedDriverId ? driversById.get(selectedDriverId) : undefined;
   const currentLoad = selectedDriver ? Math.max(0, activeDriverLoads[selectedDriver.id] || 0) : 0;
   const orderWeight = Math.max(0, order.total_weight_kg || 0);
   const projectedLoad = currentLoad + orderWeight;
@@ -206,7 +210,7 @@ function DriverDispatchPanel({
   );
   const overByKg = Math.max(0, projectedLoad - capacity);
 
-  const canSubmit = hasEnoughStock && Boolean(selectedDriver) && !isExporting;
+  const canSubmit = hasEnoughStock && (isSelfClaim || Boolean(selectedDriver)) && !isExporting;
 
   const barColorClass = isOverloaded
     ? 'bg-red-600'
@@ -216,31 +220,83 @@ function DriverDispatchPanel({
 
   return (
     <div className="space-y-3">
-      <div className="space-y-1">
-        <label htmlFor={selectId} className="block text-xs font-medium text-slate-700">
-          Chỉ định tài xế giao hàng
-        </label>
-        <select
-          id={selectId}
-          value={selectedDriverId}
-          onChange={(e) => onSelectDriver(e.target.value)}
-          disabled={activeDrivers.length === 0 || isExporting}
-          className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 cursor-pointer disabled:bg-slate-100 disabled:cursor-not-allowed"
-        >
-          <option value="">
-            {activeDrivers.length === 0
-              ? 'Chưa có tài xế đang hoạt động'
-              : 'Chọn tài xế nhận đơn...'}
-          </option>
-          {activeDrivers.map((driver) => (
-            <option key={driver.id} value={driver.id}>
-              {formatDriverOptionLabel(driver)}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={selectId} className="block text-xs font-medium text-slate-700">
+            Điều phối giao hàng
+          </label>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Hình thức phân công tài xế">
+          <button
+            type="button"
+            disabled={isExporting}
+            onClick={() => {
+              if (isSelfClaim) onSelectDriver('');
+            }}
+            className={`min-h-[40px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+              !isSelfClaim
+                ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Chỉ định tài xế
+          </button>
+          <button
+            type="button"
+            disabled={isExporting}
+            onClick={() => onSelectDriver(SELF_CLAIM_DRIVER_VALUE)}
+            className={`min-h-[40px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+              isSelfClaim
+                ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950'
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Tài xế tự nhận đơn
+          </button>
+        </div>
+
+        {!isSelfClaim && (
+          <select
+            id={selectId}
+            value={selectedDriverId}
+            onChange={(e) => onSelectDriver(e.target.value)}
+            disabled={isExporting}
+            className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 cursor-pointer disabled:bg-slate-100 disabled:cursor-not-allowed"
+          >
+            <option value="">
+              {activeDrivers.length === 0
+                ? 'Chưa có tài xế đang hoạt động'
+                : 'Chọn tài xế nhận đơn...'}
             </option>
-          ))}
-        </select>
+            <option value={SELF_CLAIM_DRIVER_VALUE}>
+              Tài xế tự nhận đơn (Mở cho tài xế chi nhánh)
+            </option>
+            {activeDrivers.map((driver) => (
+              <option key={driver.id} value={driver.id}>
+                {formatDriverOptionLabel(driver)}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
 
-      {selectedDriver ? (
+      {isSelfClaim ? (
+        <div className="rounded-lg border border-[#99E2F3] bg-[#ECFBFE] p-3 space-y-1.5 text-xs text-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900">
+              <Truck className="w-3.5 h-3.5 text-[#0E7490] shrink-0" aria-hidden="true" />
+              <span>Xuất kho mở — Tài xế tự nhận đơn</span>
+            </span>
+            <span className="font-mono tabular-nums font-semibold text-slate-900">
+              {formatNumber(orderWeight)} kg
+            </span>
+          </div>
+          <p className="text-slate-700 leading-relaxed">
+            Đơn sẽ chuyển sang mục <strong>Đơn mở · Chờ nhận</strong> để tài xế trong chi nhánh tự
+            bấm nhận đi giao.
+          </p>
+        </div>
+      ) : selectedDriver ? (
         <div
           className={`rounded-lg border p-3 space-y-2 ${
             isOverloaded
@@ -312,7 +368,8 @@ function DriverDispatchPanel({
         </div>
       ) : (
         <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-          Chọn tài xế để kiểm tra tải trọng xe (đơn này nặng{' '}
+          Chọn tài xế để kiểm tra tải trọng xe hoặc bấm <strong>Tài xế tự nhận đơn</strong> (đơn
+          này nặng{' '}
           <span className="font-mono tabular-nums font-semibold text-slate-800">
             {formatNumber(orderWeight)} kg
           </span>
@@ -332,13 +389,16 @@ function DriverDispatchPanel({
             ? 'Đang xuất kho...'
             : !hasEnoughStock
               ? 'Thiếu tồn kho'
-              : 'Xác nhận Xuất kho'}
+              : isSelfClaim
+                ? 'Xác nhận Xuất kho (Tài xế tự nhận)'
+                : 'Xác nhận Xuất kho'}
         </span>
       </button>
 
-      {hasEnoughStock && !selectedDriver && (
+      {hasEnoughStock && !isSelfClaim && !selectedDriver && (
         <p className="text-xs text-amber-700">
-          Vui lòng chọn tài xế giao hàng trước khi xác nhận xuất kho.
+          Vui lòng chọn tài xế giao hàng hoặc bật &ldquo;Tài xế tự nhận đơn&rdquo; trước khi xuất
+          kho.
         </p>
       )}
     </div>
@@ -496,6 +556,11 @@ export default function WarehouseWorkspace({
     [orders]
   );
 
+  const openDispatchedOrders = useMemo(
+    () => orders.filter((o) => o.status === 'dispatched' && !o.driver_id),
+    [orders]
+  );
+
   const filteredLots = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return lots.filter((l) => {
@@ -588,6 +653,9 @@ export default function WarehouseWorkspace({
   const getSelectedDriverId = (order: Order): string => {
     const chosen = selectedDrivers[order.id];
     if (chosen !== undefined) {
+      if (chosen === SELF_CLAIM_DRIVER_VALUE) {
+        return SELF_CLAIM_DRIVER_VALUE;
+      }
       return driversById.has(chosen) ? chosen : '';
     }
     if (order.driver_id && driversById.has(order.driver_id)) {
@@ -597,9 +665,13 @@ export default function WarehouseWorkspace({
   };
 
   const handleConfirmOrderExport = async (order: Order) => {
-    const driverId = getSelectedDriverId(order);
-    if (!driverId) {
-      setActionError('Vui lòng chọn tài xế giao hàng trước khi xác nhận xuất kho.');
+    const selectedValue = getSelectedDriverId(order);
+    const isSelfClaim = selectedValue === SELF_CLAIM_DRIVER_VALUE;
+    const driverId = isSelfClaim ? null : selectedValue;
+    if (!isSelfClaim && !driverId) {
+      setActionError(
+        'Vui lòng chọn tài xế giao hàng hoặc chọn "Tài xế tự nhận đơn" trước khi xác nhận xuất kho.'
+      );
       return;
     }
 
@@ -1250,6 +1322,41 @@ export default function WarehouseWorkspace({
               </div>
             </>
           )}
+
+          {openDispatchedOrders.length > 0 && (
+            <div className="bg-white rounded-xl border border-[#99E2F3] p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                  <Truck className="w-4 h-4 text-[#0E7490] shrink-0" aria-hidden="true" />
+                  <span>
+                    Đơn mở đã xuất kho — chờ tài xế tự nhận ({openDispatchedOrders.length})
+                  </span>
+                </div>
+                <span className="text-xs text-slate-500">
+                  Hiển thị trong mục Chờ nhận của tài xế chi nhánh
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {openDispatchedOrders.map((ord) => (
+                  <div
+                    key={ord.id}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-slate-900">{ord.order_code}</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-700">
+                        {formatNumber(ord.total_weight_kg)} kg
+                      </span>
+                    </div>
+                    <div className="font-medium text-slate-800 truncate">{ord.customer_name}</div>
+                    <div className="text-slate-600 truncate">
+                      {ord.delivery_address || 'Chưa có địa chỉ giao'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
       )}
 
@@ -1459,6 +1566,41 @@ export default function WarehouseWorkspace({
                 </div>
               </div>
             </>
+          )}
+
+          {openDispatchedOrders.length > 0 && (
+            <div className="bg-white rounded-xl border border-[#99E2F3] p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                  <Truck className="w-4 h-4 text-[#0E7490] shrink-0" aria-hidden="true" />
+                  <span>
+                    Đơn mở đã xuất kho — chờ tài xế tự nhận ({openDispatchedOrders.length})
+                  </span>
+                </div>
+                <span className="text-xs text-slate-500">
+                  Hiển thị trong mục Chờ nhận của tài xế chi nhánh
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {openDispatchedOrders.map((ord) => (
+                  <div
+                    key={ord.id}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-slate-900">{ord.order_code}</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-700">
+                        {formatNumber(ord.total_weight_kg)} kg
+                      </span>
+                    </div>
+                    <div className="font-medium text-slate-800 truncate">{ord.customer_name}</div>
+                    <div className="text-slate-600 truncate">
+                      {ord.delivery_address || 'Chưa có địa chỉ giao'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
         </section>
       )}
@@ -2233,6 +2375,41 @@ export default function WarehouseWorkspace({
                 </div>
               </div>
             </>
+          )}
+
+          {openDispatchedOrders.length > 0 && (
+            <div className="bg-white rounded-xl border border-[#99E2F3] p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                  <Truck className="w-4 h-4 text-[#0E7490] shrink-0" aria-hidden="true" />
+                  <span>
+                    Đơn mở đã xuất kho — chờ tài xế tự nhận ({openDispatchedOrders.length})
+                  </span>
+                </div>
+                <span className="text-xs text-slate-500">
+                  Hiển thị trong mục Chờ nhận của tài xế chi nhánh
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {openDispatchedOrders.map((ord) => (
+                  <div
+                    key={ord.id}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-slate-900">{ord.order_code}</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-700">
+                        {formatNumber(ord.total_weight_kg)} kg
+                      </span>
+                    </div>
+                    <div className="font-medium text-slate-800 truncate">{ord.customer_name}</div>
+                    <div className="text-slate-600 truncate">
+                      {ord.delivery_address || 'Chưa có địa chỉ giao'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
         </section>
       )}

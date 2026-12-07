@@ -1111,22 +1111,20 @@ export async function createOrderRpc(input: CreateOrderRpcInput): Promise<Create
 }
 
 /**
- * Thủ kho xác nhận xuất kho & chỉ định tài xế giao hàng.
+ * Thủ kho xác nhận xuất kho & chỉ định tài xế giao hàng (hoặc để null cho tài xế tự nhận đơn).
  */
 export async function exportOrderRpc(
   orderId: string,
   actorId: string,
-  driverId: string
+  driverId: string | null = null
 ): Promise<void> {
-  if (!driverId) {
-    throw new Error('Vui lòng chọn tài xế giao hàng trước khi xuất kho.');
-  }
+  const normalizedDriverId = driverId?.trim() || null;
 
   const supabase = createClient();
   const { error } = await supabase.rpc('confirm_warehouse_export', {
     p_order_id: orderId,
     p_actor_id: actorId,
-    p_driver_id: driverId,
+    p_driver_id: normalizedDriverId,
   });
 
   throwIfError(error, 'Không thể xác nhận xuất kho');
