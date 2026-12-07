@@ -1145,6 +1145,10 @@ export default function StaffWorkspace({
       );
     }
 
+    if (user.role === 'accountant') {
+      return <span className="text-xs text-[#0C4A6E]">Duyệt chi, Cửa hàng & Thuế</span>;
+    }
+
     return <span className="text-xs text-slate-500">Theo phân quyền kho</span>;
   };
 
@@ -1326,6 +1330,8 @@ export default function StaffWorkspace({
                         <span className="font-mono tabular-nums">
                           Chỉ tiêu: {formatVND(inv.monthly_sales_target || 0)}
                         </span>
+                      ) : inv.role === 'accountant' ? (
+                        <span>Duyệt chi, Cửa hàng & Thuế</span>
                       ) : (
                         <span>Phân quyền kho chi nhánh</span>
                       )}

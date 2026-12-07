@@ -666,6 +666,7 @@ export function mapProductImportRows(
       .filter(Boolean)
   );
   const seenEntries = new Map<string, number>();
+  const seenNewSkus = new Set<string>();
 
   const previewRows: ImportPreviewRow<ProductImportRow>[] = rows.map((raw, idx) => {
     const rowIndex = idx + 1;
@@ -701,7 +702,12 @@ export function mapProductImportRows(
       }
     }
 
-    if (!isExistingSku && !name) {
+    const isFirstAppearanceOfNewSku = Boolean(sku && !isExistingSku && !seenNewSkus.has(sku));
+    if (isFirstAppearanceOfNewSku && sku) {
+      seenNewSkus.add(sku);
+    }
+
+    if (!isExistingSku && isFirstAppearanceOfNewSku && !name) {
       errors.push('Thiếu tên gạch');
     }
 
@@ -767,50 +773,56 @@ export function mapProductImportRows(
     const imageUrl = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.image_url));
     const externalRefId = stringifyValue(pickField(lookup, PRODUCT_FIELD_ALIASES.external_ref_id));
 
-    // Chỉ điền giá trị mặc định cho SKU tạo mới; SKU đã tồn tại giữ undefined ở các cột vắng mặt để tránh ghi đè dữ liệu thật.
-    const data: ProductImportRow = isExistingSku
-      ? {
-          sku,
-          ...(name ? { name } : {}),
-          ...(parsedCatGroup.category !== undefined
-            ? { product_category: parsedCatGroup.category }
-            : {}),
-          ...(parsedCatGroup.group !== undefined
-            ? { product_group: parsedCatGroup.group }
-            : {}),
-          ...(rawUnit ? { unit_label: rawUnit } : {}),
-          ...(rawSize ? { size_label: rawSize } : {}),
-          ...(rawMaterial ? { material: rawMaterial } : {}),
-          ...(rawSurface ? { surface: rawSurface } : {}),
-          ...(parsedSqmPerBox !== undefined ? { sqm_per_box: parsedSqmPerBox } : {}),
-          ...(parsedPiecesPerBox !== undefined ? { pieces_per_box: parsedPiecesPerBox } : {}),
-          ...(parsedWeightKgPerBox !== undefined
-            ? { weight_kg_per_box: parsedWeightKgPerBox }
-            : {}),
-          ...(parsedRetailPrice !== undefined ? { retail_price: parsedRetailPrice } : {}),
-          ...(parsedContractorPrice !== undefined
-            ? { contractor_price: parsedContractorPrice }
-            : {}),
-        }
-      : {
-          sku,
-          name,
-          ...(parsedCatGroup.category !== undefined
-            ? { product_category: parsedCatGroup.category }
-            : {}),
-          ...(parsedCatGroup.group !== undefined
-            ? { product_group: parsedCatGroup.group }
-            : {}),
-          ...(rawUnit ? { unit_label: rawUnit } : {}),
-          size_label: rawSize || extractSizeLabelFromName(name),
-          material: rawMaterial || 'Porcelain',
-          surface: rawSurface || 'Bóng kiếng',
-          sqm_per_box: parsedSqmPerBox ?? 1.44,
-          pieces_per_box: parsedPiecesPerBox ?? 4,
-          weight_kg_per_box: parsedWeightKgPerBox ?? 28.5,
-          retail_price: parsedRetailPrice ?? 0,
-          contractor_price: parsedContractorPrice ?? parsedRetailPrice ?? 0,
-        };
+    // Chỉ điền giá trị mặc định ở dòng đầu tiên của SKU tạo mới; các dòng lô tiếp theo hoặc SKU đã tồn tại chỉ giữ các trường thực sự có trong dòng đó.
+    const isSanitary = parsedCatGroup.category === 'sanitary_ware';
+    const data: ProductImportRow =
+      isExistingSku || !isFirstAppearanceOfNewSku
+        ? {
+            sku,
+            ...(name ? { name } : {}),
+            ...(parsedCatGroup.category !== undefined
+              ? { product_category: parsedCatGroup.category }
+              : {}),
+            ...(parsedCatGroup.group !== undefined
+              ? { product_group: parsedCatGroup.group }
+              : {}),
+            ...(rawUnit ? { unit_label: rawUnit } : {}),
+            ...(rawSize ? { size_label: rawSize } : {}),
+            ...(rawMaterial ? { material: rawMaterial } : {}),
+            ...(rawSurface ? { surface: rawSurface } : {}),
+            ...(parsedSqmPerBox !== undefined ? { sqm_per_box: parsedSqmPerBox } : {}),
+            ...(parsedPiecesPerBox !== undefined ? { pieces_per_box: parsedPiecesPerBox } : {}),
+            ...(parsedWeightKgPerBox !== undefined
+              ? { weight_kg_per_box: parsedWeightKgPerBox }
+              : {}),
+            ...(parsedRetailPrice !== undefined ? { retail_price: parsedRetailPrice } : {}),
+            ...(parsedContractorPrice !== undefined
+              ? { contractor_price: parsedContractorPrice }
+              : {}),
+          }
+        : {
+            sku,
+            name,
+            ...(parsedCatGroup.category !== undefined
+              ? { product_category: parsedCatGroup.category }
+              : {}),
+            ...(parsedCatGroup.group !== undefined
+              ? { product_group: parsedCatGroup.group }
+              : {}),
+            ...(rawUnit
+              ? { unit_label: rawUnit }
+              : isSanitary
+                ? { unit_label: 'Bộ' }
+                : {}),
+            size_label: rawSize || extractSizeLabelFromName(name),
+            material: rawMaterial || (isSanitary ? 'Sứ vệ sinh' : 'Porcelain'),
+            surface: rawSurface || (isSanitary ? 'Men nano' : 'Bóng kiếng'),
+            sqm_per_box: parsedSqmPerBox ?? (isSanitary ? 1 : 1.44),
+            pieces_per_box: parsedPiecesPerBox ?? (isSanitary ? 1 : 4),
+            weight_kg_per_box: parsedWeightKgPerBox ?? 28.5,
+            retail_price: parsedRetailPrice ?? 0,
+            contractor_price: parsedContractorPrice ?? parsedRetailPrice ?? 0,
+          };
 
     if (allowCostPrice && costPrice !== undefined) {
       data.cost_price = costPrice;
@@ -936,13 +948,16 @@ export function mapCustomerImportRows(
 export function buildSampleProductWorkbook(includeCostPrice = true): ArrayBuffer {
   const headers = [
     'Mã SKU',
-    'Tên gạch',
+    'Tên sản phẩm',
+    'Dạng hàng',
+    'Nhóm hàng',
+    'Đơn vị tính',
     'Kích thước',
     'Chất liệu',
     'Bề mặt',
     'm2/thùng',
     'Viên/thùng',
-    'Kg/thùng',
+    'Kg/đơn vị',
     'Giá lẻ',
     'Giá thợ',
     ...(includeCostPrice ? ['Giá vốn'] : []),
@@ -955,6 +970,9 @@ export function buildSampleProductWorkbook(includeCostPrice = true): ArrayBuffer
     [
       'G3060-VM01',
       'Gạch Ốp Tường Vân Mây Trắng 30x60',
+      'Gạch kiến trúc',
+      'I',
+      'Thùng',
       '30x60',
       'Ceramic',
       'Bóng kiếng',
@@ -971,6 +989,9 @@ export function buildSampleProductWorkbook(includeCostPrice = true): ArrayBuffer
     [
       'G6060-DA02',
       'Gạch Porcelain Vân Đá Xám 60x60',
+      'Gạch kiến trúc',
+      'III',
+      'Thùng',
       '60x60',
       'Porcelain',
       'Mờ Matt',
@@ -984,11 +1005,30 @@ export function buildSampleProductWorkbook(includeCostPrice = true): ArrayBuffer
       'Tone M1 / Cal 03',
       30,
     ],
+    [
+      'TBVS-BC01',
+      'Bồn cầu 1 khối Men Nano',
+      'Thiết bị vệ sinh',
+      'TBVS',
+      'Bộ',
+      '70x40x68 cm',
+      'Sứ vệ sinh',
+      'Men nano',
+      1,
+      1,
+      42,
+      3850000,
+      3400000,
+      ...(includeCostPrice ? [2500000] : []),
+      'LOT-VS01',
+      'Trắng sứ',
+      12,
+    ],
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet([headers, ...rows]);
   const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'SanPham_LoGach');
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'SanPham_LoHang');
   return XLSX.write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
 }
 

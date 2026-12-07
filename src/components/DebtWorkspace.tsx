@@ -417,7 +417,8 @@ export default function DebtWorkspace({
   const [searchQuery, setSearchQuery] = useState('');
   const [collectTarget, setCollectTarget] = useState<DebtTarget | null>(null);
 
-  const isManager = currentUser.role === 'branch_manager';
+  const isManager =
+    currentUser.role === 'branch_manager' || currentUser.role === 'accountant';
 
   const staffById = useMemo(
     () => new Map(staffList.map((s) => [s.id, s])),

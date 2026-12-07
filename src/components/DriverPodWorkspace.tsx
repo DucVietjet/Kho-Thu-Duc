@@ -44,6 +44,7 @@ export interface DriverPodConfirmPayload {
   codPaymentMethod: CodPaymentMethod;
   hasBreakage: boolean;
   breakageNote: string;
+  breakageImageFile?: File | null;
   capturedAt: string;
 }
 
@@ -72,6 +73,7 @@ interface PodDraft {
   codAmountInput: string;
   hasBreakage: boolean;
   breakageNote: string;
+  breakageImageFile: File | null;
   isProcessingPhoto: boolean;
   photoError: string | null;
 }
@@ -87,6 +89,7 @@ const DEFAULT_DRAFT: PodDraft = {
   codAmountInput: '0',
   hasBreakage: false,
   breakageNote: '',
+  breakageImageFile: null,
   isProcessingPhoto: false,
   photoError: null,
 };
@@ -152,11 +155,13 @@ function formatDeliveredGpsText(order: Order): string {
 }
 
 function buildItemsSummary(order: Order, productsById: Map<string, TileProduct>): string {
-  if (!order.items || order.items.length === 0) return 'Chưa có chi tiết gạch';
+  if (!order.items || order.items.length === 0) return 'Chưa có chi tiết hàng';
   return order.items
     .map((item) => {
       const prod = productsById.get(item.product_id);
-      return `${prod?.sku || 'SKU'} (${item.qty_boxes} thùng)`;
+      const u =
+        prod?.unit_label || (prod?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng');
+      return `${prod?.sku || 'SKU'} (${item.qty_boxes} ${u})`;
     })
     .join(', ');
 }
@@ -538,27 +543,56 @@ function InTransitPodPanel({
         </label>
 
         {draft.hasBreakage && (
-          <div>
-            <label
-              htmlFor={`${inputIdPrefix}-breakage-note-${order.id}`}
-              className="block text-xs font-medium text-slate-700 mb-1"
-            >
-              Ghi chú số thùng bể vỡ (để NVKD xuất bù)
-            </label>
-            <input
-              id={`${inputIdPrefix}-breakage-note-${order.id}`}
-              type="text"
-              value={draft.breakageNote}
-              disabled={isSubmitting}
-              onChange={(e) =>
-                onUpdateDraft(order.id, (current) => ({
-                  ...current,
-                  breakageNote: e.target.value,
-                }))
-              }
-              placeholder="VD: Vỡ 2 thùng G6060-DA02 khi hạ xuống công trình"
-              className="w-full min-h-[44px] rounded-lg border border-red-300 px-3 text-xs bg-white text-slate-900"
-            />
+          <div className="space-y-2.5">
+            <div>
+              <label
+                htmlFor={`${inputIdPrefix}-breakage-note-${order.id}`}
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Ghi chú số lượng hàng bể vỡ (để NVKD/Kế toán xuất bù)
+              </label>
+              <input
+                id={`${inputIdPrefix}-breakage-note-${order.id}`}
+                type="text"
+                value={draft.breakageNote}
+                disabled={isSubmitting}
+                onChange={(e) =>
+                  onUpdateDraft(order.id, (current) => ({
+                    ...current,
+                    breakageNote: e.target.value,
+                  }))
+                }
+                placeholder="VD: Vỡ 2 thùng G6060-DA02 khi hạ xuống công trình"
+                className="w-full min-h-[44px] rounded-lg border border-red-300 px-3 text-xs bg-white text-slate-900"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`${inputIdPrefix}-breakage-photo-${order.id}`}
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Ảnh chụp hàng bể vỡ (tùy chọn)
+              </label>
+              <input
+                id={`${inputIdPrefix}-breakage-photo-${order.id}`}
+                type="file"
+                accept="image/*"
+                disabled={isSubmitting}
+                onChange={(e) => {
+                  const file = e.target.files?.[0] ?? null;
+                  onUpdateDraft(order.id, (current) => ({
+                    ...current,
+                    breakageImageFile: file,
+                  }));
+                }}
+                className="block w-full text-xs text-slate-600 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border file:border-slate-300 file:text-xs file:font-semibold file:bg-white file:text-slate-700 hover:file:bg-slate-50 cursor-pointer"
+              />
+              {draft.breakageImageFile && (
+                <div className="text-[11px] text-emerald-700 mt-1">
+                  Đã chọn ảnh bể vỡ: {draft.breakageImageFile.name}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -800,6 +834,7 @@ export default function DriverPodWorkspace({
         codPaymentMethod: codValidation.effectiveMethod,
         hasBreakage: draft.hasBreakage,
         breakageNote: draft.breakageNote.trim(),
+        breakageImageFile: draft.hasBreakage ? draft.breakageImageFile : null,
         capturedAt: draft.capturedAt || new Date().toISOString(),
       });
 

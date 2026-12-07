@@ -39,8 +39,11 @@ export default function AuthCallbackPage() {
   }, [router]);
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white text-sm">
-      Đang xác thực đăng nhập Google OAuth...
+    <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] text-slate-900 text-sm font-medium">
+      <div className="bg-white border border-[#99E2F3] rounded-xl px-5 py-4 flex items-center gap-3 shadow-xs">
+        <span className="w-3 h-3 rounded-full bg-[#31C3E3] animate-pulse" aria-hidden="true" />
+        <span>Đang xác thực đăng nhập Google OAuth...</span>
+      </div>
     </div>
   );
 }

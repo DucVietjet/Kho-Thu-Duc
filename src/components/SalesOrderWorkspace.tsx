@@ -3,32 +3,38 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AdjustmentRequest,
+  ARCHITECTURAL_GROUPS,
   Customer,
   CustomerType,
   INVOICE_TYPE_LABELS,
   InvoiceType,
+  MonthlySalesTarget,
   ORDER_STATUS_LABELS,
   Order,
   OrderStatus,
   PaymentMethod,
+  PRODUCT_CATEGORY_LABELS,
+  ReturnRecord,
   ROLE_PERMISSIONS,
   TileLot,
   TileProduct,
   UserProfile,
 } from '@/types/domain';
 import { formatVND } from '@/lib/demo-data';
+import { resolvePeriodTargetForStaff } from '@/lib/report-exporter';
 import { parseZaloMessageLocally } from '@/lib/zalo-ai-parser';
 import {
   AlertCircle,
   AlertTriangle,
+  Ban,
   Banknote,
+  BarChart3,
   Building2,
   Calculator,
   Check,
   CheckCircle2,
   Clock,
   Edit3,
-  FileSpreadsheet,
   FileText,
   Landmark,
   PackagePlus,
@@ -39,6 +45,7 @@ import {
   Search,
   Sparkles,
   Store,
+  Target,
   Trash2,
   UserCheck,
   X,
@@ -79,9 +86,12 @@ interface SalesOrderWorkspaceProps {
   products: TileProduct[];
   lots: TileLot[];
   orders: Order[];
+  returns?: ReturnRecord[];
   customers?: Customer[];
   adjustmentRequests?: AdjustmentRequest[];
+  monthlySalesTargets?: MonthlySalesTarget[];
   onCreateOrder: (newOrder: CreateSalesOrderPayload) => Promise<void> | void;
+  onCancelOrder?: (orderId: string, reason?: string) => Promise<void> | void;
   onCreateAdjustmentRequest?: (
     input: CreateAdjustmentRequestPayload
   ) => Promise<void> | void;
@@ -111,7 +121,6 @@ interface SalesOrderWorkspaceProps {
   ) => Promise<void> | void;
   onOpenPrintSheet?: (order: Order) => void;
   onOpenQrScanner?: () => void;
-  onOpenImportModal?: () => void;
   qrSelection?: { productId: string; lotId: string; seq: number } | null;
   onQrSelectionConsumed?: () => void;
 }
@@ -191,14 +200,37 @@ function getAdjustmentStatusLabel(status: AdjustmentRequest['status']): string {
   }
 }
 
+function pickBestLotForProduct(productLots: TileLot[]): TileLot | undefined {
+  return (
+    productLots.find((l) => l.qty_on_hand - l.qty_reserved > 0) ||
+    productLots[0]
+  );
+}
+
+function extractSalesYearMonth(
+  dateStr?: string
+): { year: string; month: string } | null {
+  if (!dateStr) return null;
+  const dateOnly = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/.exec(dateStr.trim());
+  if (dateOnly) {
+    return { year: dateOnly[1], month: String(Number(dateOnly[2])) };
+  }
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return null;
+  return { year: String(d.getFullYear()), month: String(d.getMonth() + 1) };
+}
+
 export default function SalesOrderWorkspace({
   currentUser,
   products,
   lots,
   orders,
+  returns = [],
   customers = [],
   adjustmentRequests = [],
+  monthlySalesTargets = [],
   onCreateOrder,
+  onCancelOrder,
   onCreateAdjustmentRequest,
   onReviewAdjustmentRequest,
   onAddExtraToOrder,
@@ -206,10 +238,21 @@ export default function SalesOrderWorkspace({
   onProcessReturn80,
   onOpenPrintSheet,
   onOpenQrScanner,
-  onOpenImportModal,
   qrSelection,
   onQrSelectionConsumed,
 }: SalesOrderWorkspaceProps) {
+  const [salesView, setSalesView] = useState<'orders' | 'my_kpi'>('orders');
+  const [kpiYear, setKpiYear] = useState<string>(() =>
+    String(new Date().getFullYear())
+  );
+  const [kpiMonth, setKpiMonth] = useState<string>(() =>
+    String(new Date().getMonth() + 1)
+  );
+  const [cancelTargetOrder, setCancelTargetOrder] = useState<Order | null>(null);
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancellingOrder, setCancellingOrder] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+
   const [zaloText, setZaloText] = useState('');
   const [parsing, setParsing] = useState(false);
   const [aiNote, setAiNote] = useState<string | null>(null);
@@ -336,7 +379,7 @@ export default function SalesOrderWorkspace({
         ? lots.filter((l) => l.product_id === product.id)
         : [];
       const lot =
-        productLots.find((l) => l.id === line.lotId) || productLots[0];
+        productLots.find((l) => l.id === line.lotId) || pickBestLotForProduct(productLots);
       const unitPrice = product
         ? contractorPricing
           ? product.contractor_price
@@ -385,10 +428,12 @@ export default function SalesOrderWorkspace({
     for (const [lotId, needed] of lotDemand.entries()) {
       const lot = lotsById.get(lotId);
       if (!lot) continue;
+      const prod = productsById.get(lot.product_id);
+      const unitLabel = prod?.unit_label || (prod?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng');
       const available = Math.max(0, lot.qty_on_hand - lot.qty_reserved);
       if (needed > available) {
         stockConflicts.push(
-          `Lô ${lot.lot_code} chỉ còn ${available} thùng khả dụng (cần ${needed} thùng).`
+          `Lô ${lot.lot_code} chỉ còn ${available} ${unitLabel} khả dụng (cần ${needed} ${unitLabel}).`
         );
       }
     }
@@ -399,7 +444,196 @@ export default function SalesOrderWorkspace({
       totalWeightKg,
       stockConflicts,
     };
-  }, [resolvedLines, lotsById]);
+  }, [resolvedLines, lotsById, productsById]);
+
+  const kpiAvailableYears = useMemo(() => {
+    const years = new Set<string>([kpiYear, '2026', '2025']);
+    for (const ord of orders) {
+      if (ord.sales_id !== currentUser.id) continue;
+      const ym = extractSalesYearMonth(ord.created_at);
+      if (ym) years.add(ym.year);
+    }
+    for (const t of monthlySalesTargets) {
+      if (t.sales_id === currentUser.id) {
+        const ym = extractSalesYearMonth(t.target_month);
+        if (ym) years.add(ym.year);
+      }
+    }
+    return Array.from(years).sort((a, b) => Number(b) - Number(a));
+  }, [orders, monthlySalesTargets, currentUser.id, kpiYear]);
+
+  const personalKpiStats = useMemo(() => {
+    const periodMode: 'month' | 'year' = kpiMonth === 'all' ? 'year' : 'month';
+    const monthNum =
+      kpiMonth === 'all' ? 1 : Math.max(1, Math.min(12, Number(kpiMonth) || 1));
+
+    const myOrdersAll = orders.filter((o) => o.sales_id === currentUser.id);
+    const myOrderIds = new Set(myOrdersAll.map((o) => o.id));
+    const ordersByIdLocal = new Map(myOrdersAll.map((o) => [o.id, o]));
+
+    const matchSelectedPeriod = (dateStr?: string) => {
+      const ym = extractSalesYearMonth(dateStr);
+      if (!ym) return false;
+      if (ym.year !== kpiYear) return false;
+      if (periodMode === 'month' && ym.month !== kpiMonth) return false;
+      return true;
+    };
+
+    const periodOrders = myOrdersAll.filter(
+      (o) => o.status !== 'cancelled' && matchSelectedPeriod(o.created_at)
+    );
+    const periodReturns = returns.filter(
+      (r) => myOrderIds.has(r.order_id) && matchSelectedPeriod(r.created_at)
+    );
+
+    const bookedSales = periodOrders.reduce((s, o) => s + o.total_amount, 0);
+    const deliveredGross = periodOrders
+      .filter((o) => o.status === 'delivered')
+      .reduce((s, o) => s + o.total_amount, 0);
+    const returnedTotal = periodReturns.reduce((s, r) => s + r.original_value, 0);
+    const realizedSales = Math.max(0, deliveredGross - returnedTotal);
+
+    const targetSales = resolvePeriodTargetForStaff(
+      currentUser,
+      periodMode,
+      kpiYear,
+      monthNum,
+      monthlySalesTargets
+    );
+    const targetPct =
+      targetSales > 0 ? Math.round((realizedSales / targetSales) * 100) : 0;
+
+    type GroupKey = 'I' | 'II' | 'III' | 'IV' | 'V' | 'TBVS';
+    const groupMap = new Map<
+      GroupKey,
+      {
+        key: GroupKey;
+        label: string;
+        bookedQty: number;
+        realizedQty: number;
+        bookedAmount: number;
+        realizedAmount: number;
+      }
+    >();
+
+    for (const g of ARCHITECTURAL_GROUPS) {
+      groupMap.set(g, {
+        key: g,
+        label: `Gạch kiến trúc — Nhóm ${g}`,
+        bookedQty: 0,
+        realizedQty: 0,
+        bookedAmount: 0,
+        realizedAmount: 0,
+      });
+    }
+    groupMap.set('TBVS', {
+      key: 'TBVS',
+      label: PRODUCT_CATEGORY_LABELS.sanitary_ware,
+      bookedQty: 0,
+      realizedQty: 0,
+      bookedAmount: 0,
+      realizedAmount: 0,
+    });
+
+    const getGroupForProduct = (prod?: TileProduct): GroupKey => {
+      if (prod?.product_category === 'sanitary_ware' || prod?.product_group === 'TBVS') {
+        return 'TBVS';
+      }
+      if (
+        prod?.product_group === 'I' ||
+        prod?.product_group === 'II' ||
+        prod?.product_group === 'III' ||
+        prod?.product_group === 'IV' ||
+        prod?.product_group === 'V'
+      ) {
+        return prod.product_group;
+      }
+      return 'I';
+    };
+
+    for (const ord of periodOrders) {
+      for (const item of ord.items) {
+        if (item.item_type === 'breakage_replacement') continue;
+        const gk = getGroupForProduct(productsById.get(item.product_id));
+        const entry = groupMap.get(gk)!;
+        entry.bookedQty += item.qty_boxes;
+        entry.bookedAmount += item.line_total;
+        if (ord.status === 'delivered') {
+          entry.realizedQty += item.qty_boxes;
+          entry.realizedAmount += item.line_total;
+        }
+      }
+    }
+
+    for (const ret of periodReturns) {
+      const ord = ordersByIdLocal.get(ret.order_id);
+      if (!ord || ord.status !== 'delivered') continue;
+      const gk = getGroupForProduct(productsById.get(ret.product_id));
+      const entry = groupMap.get(gk)!;
+      entry.realizedQty = Math.max(0, entry.realizedQty - (ret.qty_boxes || 0));
+      entry.realizedAmount = Math.max(0, entry.realizedAmount - (ret.original_value || 0));
+    }
+
+    const groupRows = Array.from(groupMap.values());
+
+    // Chuỗi 12 tháng T1..T12 của năm đang chọn
+    const monthlySeries = Array.from({ length: 12 }, (_, idx) => {
+      const m = idx + 1;
+      const mStr = String(m);
+      const mOrders = myOrdersAll.filter((o) => {
+        if (o.status === 'cancelled') return false;
+        const ym = extractSalesYearMonth(o.created_at);
+        return ym?.year === kpiYear && ym.month === mStr;
+      });
+      const mReturns = returns.filter((r) => {
+        if (!myOrderIds.has(r.order_id)) return false;
+        const ym = extractSalesYearMonth(r.created_at);
+        return ym?.year === kpiYear && ym.month === mStr;
+      });
+      const booked = mOrders.reduce((s, o) => s + o.total_amount, 0);
+      const deliv = mOrders
+        .filter((o) => o.status === 'delivered')
+        .reduce((s, o) => s + o.total_amount, 0);
+      const retAmt = mReturns.reduce((s, r) => s + r.original_value, 0);
+      const realized = Math.max(0, deliv - retAmt);
+      const target = resolvePeriodTargetForStaff(
+        currentUser,
+        'month',
+        kpiYear,
+        m,
+        monthlySalesTargets
+      );
+      const pct = target > 0 ? Math.round((realized / target) * 100) : 0;
+      return {
+        monthKey: mStr,
+        label: `T${m}`,
+        booked,
+        realized,
+        target,
+        pct,
+        orderCount: mOrders.length,
+      };
+    });
+
+    return {
+      periodMode,
+      orderCount: periodOrders.length,
+      bookedSales,
+      realizedSales,
+      targetSales,
+      targetPct,
+      groupRows,
+      monthlySeries,
+    };
+  }, [
+    orders,
+    returns,
+    currentUser,
+    kpiYear,
+    kpiMonth,
+    monthlySalesTargets,
+    productsById,
+  ]);
 
   const matchingCustomers = useMemo(() => {
     if (customers.length === 0) return [];
@@ -484,7 +718,9 @@ export default function SalesOrderWorkspace({
       prev.map((line) => {
         if (line.key !== key) return line;
         if (patch.productId !== undefined && patch.productId !== line.productId) {
-          const nextLot = lots.find((l) => l.product_id === patch.productId);
+          const nextLot = pickBestLotForProduct(
+            lots.filter((l) => l.product_id === patch.productId)
+          );
           return {
             ...line,
             productId: patch.productId,
@@ -499,7 +735,7 @@ export default function SalesOrderWorkspace({
   const handleAddOrderLine = () => {
     const defaultProd = activeProducts[0];
     const defaultLot = defaultProd
-      ? lots.find((l) => l.product_id === defaultProd.id)
+      ? pickBestLotForProduct(lots.filter((l) => l.product_id === defaultProd.id))
       : undefined;
     setOrderLines((prev) => [
       ...prev,
@@ -519,7 +755,13 @@ export default function SalesOrderWorkspace({
 
   const handleApplySqmCalc = () => {
     const firstProduct = resolvedLines[0]?.product;
-    if (!firstProduct || calcSqm <= 0) return;
+    if (
+      !firstProduct ||
+      firstProduct.product_category === 'sanitary_ware' ||
+      calcSqm <= 0
+    ) {
+      return;
+    }
     const totalSqm = calcSqm * (1 + Math.max(0, wastagePct) / 100);
     const boxes = Math.max(1, Math.ceil(totalSqm / firstProduct.sqm_per_box));
     const targetKey = resolvedLines[0].key;
@@ -554,7 +796,9 @@ export default function SalesOrderWorkspace({
 
       const firstItem = data.items?.[0];
       if (firstItem) {
-        const matchingLot = lots.find((l) => l.product_id === firstItem.productId);
+        const matchingLot = pickBestLotForProduct(
+          lots.filter((l) => l.product_id === firstItem.productId)
+        );
         setOrderLines([
           {
             key: 'line-1',
@@ -707,8 +951,12 @@ export default function SalesOrderWorkspace({
     }
 
     if (editAction === 'return80' && actionQty > selectedOrderItem.qty_boxes) {
+      const itemProd = productsById.get(selectedOrderItem.product_id);
+      const itemUnit =
+        itemProd?.unit_label ||
+        (itemProd?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng');
       setActionError(
-        `Số lượng hoàn hàng (${actionQty} thùng) không thể vượt quá số lượng của dòng gạch (${selectedOrderItem.qty_boxes} thùng).`
+        `Số lượng hoàn hàng (${actionQty} ${itemUnit}) không thể vượt quá số lượng của dòng hàng (${selectedOrderItem.qty_boxes} ${itemUnit}).`
       );
       return;
     }
@@ -790,38 +1038,78 @@ export default function SalesOrderWorkspace({
     }
   };
 
+  const handleConfirmCancelOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelTargetOrder || !onCancelOrder) return;
+    setCancelError(null);
+    setCancellingOrder(true);
+    try {
+      await onCancelOrder(cancelTargetOrder.id, cancelReason.trim() || undefined);
+      setCancelTargetOrder(null);
+      setCancelReason('');
+    } catch (err) {
+      setCancelError(err instanceof Error ? err.message : 'Không thể hủy đơn hàng.');
+    } finally {
+      setCancellingOrder(false);
+    }
+  };
+
+  const maxKpiChartVal = Math.max(
+    1,
+    ...personalKpiStats.monthlySeries.map((m) => Math.max(m.booked, m.realized, m.target))
+  );
+  const firstOrderProductIsSanitary =
+    resolvedLines[0]?.product?.product_category === 'sanitary_ware';
+
   return (
     <div className="space-y-6">
-      {/* Thanh công cụ nhanh: Quét QR & Import Khách hàng */}
-      {(onOpenQrScanner || onOpenImportModal) && (
-        <div className="bg-white rounded-xl border border-slate-200 p-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-slate-600">
-            Công cụ bán hàng nhanh: quét mã QR kệ mẫu xem tồn lô thực tế hoặc nhập danh sách khách hàng.
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {onOpenQrScanner && (
-              <button
-                type="button"
-                onClick={onOpenQrScanner}
-                className="min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <QrCode className="w-4 h-4 text-slate-700 shrink-0" aria-hidden="true" />
-                <span>Quét QR lô gạch</span>
-              </button>
-            )}
-            {onOpenImportModal && (
-              <button
-                type="button"
-                onClick={onOpenImportModal}
-                className="min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <FileSpreadsheet className="w-4 h-4 text-[#0E7490] shrink-0" aria-hidden="true" />
-                <span>Nhập Cửa hàng Excel/PDF</span>
-              </button>
-            )}
-          </div>
+      {/* Thanh chuyển phân hệ NVKD & Quét QR */}
+      <div className="bg-white rounded-xl border border-slate-200 p-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div role="tablist" aria-label="Chức năng bán hàng NVKD" className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={salesView === 'orders'}
+            onClick={() => setSalesView('orders')}
+            className={`min-h-[44px] px-4 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+              salesView === 'orders'
+                ? 'bg-[#31C3E3] text-slate-950'
+                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <FileText className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Lên đơn & Quản lý đơn</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={salesView === 'my_kpi'}
+            onClick={() => setSalesView('my_kpi')}
+            className={`min-h-[44px] px-4 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+              salesView === 'my_kpi'
+                ? 'bg-[#31C3E3] text-slate-950'
+                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <BarChart3 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>KPI Doanh số của tôi</span>
+          </button>
         </div>
-      )}
+
+        {onOpenQrScanner && (
+          <button
+            type="button"
+            onClick={onOpenQrScanner}
+            className="min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <QrCode className="w-4 h-4 text-slate-700 shrink-0" aria-hidden="true" />
+            <span>Quét QR lô hàng</span>
+          </button>
+        )}
+      </div>
+
+      {salesView === 'orders' ? (
+        <>
 
       {/* Khu vực AI đọc tin nhắn Zalo + Form lên đơn */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -887,43 +1175,50 @@ export default function SalesOrderWorkspace({
               <Calculator className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
               <span>Tính nhanh m² sang Số thùng (kèm hao hụt)</span>
             </div>
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label htmlFor="calc-sqm" className="text-xs text-slate-500">
-                  Diện tích (m²)
-                </label>
-                <input
-                  id="calc-sqm"
-                  type="number"
-                  min={1}
-                  value={calcSqm}
-                  onChange={(e) => setCalcSqm(Number(e.target.value))}
-                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-2.5 text-sm font-mono tabular-nums"
-                />
+            {firstOrderProductIsSanitary ? (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+                Dòng hàng đầu tiên đang chọn là <strong>Thiết bị vệ sinh</strong> (bán theo{' '}
+                {resolvedLines[0]?.product?.unit_label || 'Bộ'}, không quy đổi m²).
               </div>
-              <div>
-                <label htmlFor="calc-wastage" className="text-xs text-slate-500">
-                  Hao hụt (%)
-                </label>
-                <input
-                  id="calc-wastage"
-                  type="number"
-                  min={0}
-                  value={wastagePct}
-                  onChange={(e) => setWastagePct(Number(e.target.value))}
-                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-2.5 text-sm font-mono tabular-nums"
-                />
+            ) : (
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label htmlFor="calc-sqm" className="text-xs text-slate-500">
+                    Diện tích (m²)
+                  </label>
+                  <input
+                    id="calc-sqm"
+                    type="number"
+                    min={1}
+                    value={calcSqm}
+                    onChange={(e) => setCalcSqm(Number(e.target.value))}
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-2.5 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="calc-wastage" className="text-xs text-slate-500">
+                    Hao hụt (%)
+                  </label>
+                  <input
+                    id="calc-wastage"
+                    type="number"
+                    min={0}
+                    value={wastagePct}
+                    onChange={(e) => setWastagePct(Number(e.target.value))}
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-2.5 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div className="flex items-end">
+                  <button
+                    type="button"
+                    onClick={handleApplySqmCalc}
+                    className="w-full min-h-[44px] px-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-xs cursor-pointer"
+                  >
+                    Áp dụng
+                  </button>
+                </div>
               </div>
-              <div className="flex items-end">
-                <button
-                  type="button"
-                  onClick={handleApplySqmCalc}
-                  className="w-full min-h-[44px] px-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-xs cursor-pointer"
-                >
-                  Áp dụng
-                </button>
-              </div>
-            </div>
+            )}
           </div>
         </div>
 
@@ -1377,7 +1672,9 @@ export default function SalesOrderWorkspace({
                 {formatVND(orderTotals.totalAmount)}
               </span>
               <span className="text-xs font-mono tabular-nums text-slate-500">
-                {orderTotals.totalSqm.toFixed(2)} m² | {orderTotals.totalWeightKg.toFixed(1)} kg
+                {orderTotals.totalSqm > 0
+                  ? `${orderTotals.totalSqm.toFixed(2)} m² | ${orderTotals.totalWeightKg.toFixed(1)} kg`
+                  : `${orderTotals.totalWeightKg.toFixed(1)} kg`}
               </span>
             </div>
           </div>
@@ -1618,7 +1915,12 @@ export default function SalesOrderWorkspace({
                     </div>
 
                     <div className="text-xs text-slate-700 font-mono tabular-nums">
-                      {prod?.sku || 'SKU'} ({totalBoxes} thùng) | Lô {lot?.lot_code || 'N/A'}
+                      {prod?.sku || 'SKU'} (
+                      {firstItem?.qty_boxes ?? totalBoxes}{' '}
+                      {prod?.unit_label ||
+                        (prod?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng')}
+                      ) | Lô {lot?.lot_code || 'N/A'}
+                      {ord.items.length > 1 ? ` (+${ord.items.length - 1} mẫu khác)` : ''}
                     </div>
 
                     {pendingReqCount > 0 && (
@@ -1648,6 +1950,22 @@ export default function SalesOrderWorkspace({
                           <span>Xử lý phát sinh</span>
                         </button>
                       )}
+                      {onCancelOrder &&
+                        (ord.status === 'pending_warehouse' || ord.status === 'draft_ai') &&
+                        (isManager || ord.sales_id === currentUser.id) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCancelTargetOrder(ord);
+                              setCancelReason('');
+                              setCancelError(null);
+                            }}
+                            className="min-h-[44px] px-3 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <Ban className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>Hủy đơn</span>
+                          </button>
+                        )}
                     </div>
                   </article>
                 );
@@ -1696,7 +2014,12 @@ export default function SalesOrderWorkspace({
                         </td>
                         <td className="px-4 py-3 font-mono tabular-nums">
                           <div className="text-slate-800">
-                            {prod?.sku || 'SKU'} ({totalBoxes} thùng)
+                            {prod?.sku || 'SKU'} (
+                            {firstItem?.qty_boxes ?? totalBoxes}{' '}
+                            {prod?.unit_label ||
+                              (prod?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng')}
+                            )
+                            {ord.items.length > 1 ? ` (+${ord.items.length - 1})` : ''}
                           </div>
                           <div className="text-xs text-slate-500">
                             Lô: {lot?.lot_code || 'N/A'}
@@ -1748,6 +2071,22 @@ export default function SalesOrderWorkspace({
                                 <span>Xử lý phát sinh</span>
                               </button>
                             )}
+                            {onCancelOrder &&
+                              (ord.status === 'pending_warehouse' || ord.status === 'draft_ai') &&
+                              (isManager || ord.sales_id === currentUser.id) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCancelTargetOrder(ord);
+                                    setCancelReason('');
+                                    setCancelError(null);
+                                  }}
+                                  className="min-h-[44px] px-3 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Ban className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                  <span>Hủy đơn</span>
+                                </button>
+                              )}
                           </div>
                         </td>
                       </tr>
@@ -1759,6 +2098,359 @@ export default function SalesOrderWorkspace({
           </>
         )}
       </section>
+        </>
+      ) : (
+        <div className="space-y-6">
+          {/* Bộ lọc kỳ KPI cá nhân NVKD */}
+          <div className="bg-white rounded-xl border-2 border-[#31C3E3]/50 p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#31C3E3] text-slate-950 flex items-center justify-center shrink-0">
+                <Target className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  KPI Doanh số Cá nhân — {currentUser.full_name}
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Theo dõi chỉ tiêu từng tháng trong năm và cơ cấu doanh số tách riêng theo Nhóm hàng I–V & TBVS
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+                <button
+                  type="button"
+                  aria-pressed={kpiMonth !== 'all'}
+                  onClick={() => {
+                    if (kpiMonth === 'all') {
+                      setKpiMonth(String(new Date().getMonth() + 1));
+                    }
+                  }}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold cursor-pointer ${
+                    kpiMonth !== 'all'
+                      ? 'bg-[#31C3E3] text-slate-950 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Theo Tháng
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={kpiMonth === 'all'}
+                  onClick={() => setKpiMonth('all')}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold cursor-pointer ${
+                    kpiMonth === 'all'
+                      ? 'bg-[#31C3E3] text-slate-950 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Cả năm
+                </button>
+              </div>
+
+              <select
+                value={kpiYear}
+                onChange={(e) => setKpiYear(e.target.value)}
+                aria-label="Chọn năm xem KPI cá nhân"
+                className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 cursor-pointer"
+              >
+                {kpiAvailableYears.map((yr) => (
+                  <option key={yr} value={yr}>
+                    Năm {yr}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={kpiMonth}
+                onChange={(e) => setKpiMonth(e.target.value)}
+                aria-label="Chọn tháng xem KPI cá nhân"
+                className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 cursor-pointer"
+              >
+                <option value="all">Cả năm {kpiYear}</option>
+                {Array.from({ length: 12 }, (_, idx) => String(idx + 1)).map((m) => (
+                  <option key={m} value={m}>
+                    Tháng {m}/{kpiYear}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* 4 Thẻ KPI Cá nhân */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white rounded-xl border border-slate-200 p-4">
+              <div className="text-xs font-medium text-slate-500">
+                Chỉ tiêu kỳ (
+                {kpiMonth === 'all' ? `Năm ${kpiYear}` : `Tháng ${kpiMonth}/${kpiYear}`})
+              </div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                {formatVND(personalKpiStats.targetSales)}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">
+                Do Trưởng chi nhánh giao
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-slate-200 p-4">
+              <div className="text-xs font-medium text-slate-500">Doanh số Đã đặt</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                {formatVND(personalKpiStats.bookedSales)}
+              </div>
+              <div className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                {personalKpiStats.orderCount} đơn hàng không hủy
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-slate-200 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-500">
+                  Doanh số Đã đạt (thực tế)
+                </span>
+                <span
+                  className={`text-xs font-bold font-mono tabular-nums px-2 py-0.5 rounded border ${
+                    personalKpiStats.targetPct >= 100
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      : 'bg-[#ECFBFE] border-[#99E2F3] text-[#0C4A6E]'
+                  }`}
+                >
+                  {personalKpiStats.targetPct}% KPI
+                </span>
+              </div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
+                {formatVND(personalKpiStats.realizedSales)}
+              </div>
+              <div className="h-2 rounded-full bg-slate-100 overflow-hidden mt-2">
+                <div
+                  className="h-full rounded-full bg-[#31C3E3] transition-all duration-200"
+                  style={{ width: `${Math.min(100, personalKpiStats.targetPct)}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-slate-200 p-4">
+              <div className="text-xs font-medium text-slate-500">
+                {personalKpiStats.realizedSales >= personalKpiStats.targetSales
+                  ? 'Vượt chỉ tiêu'
+                  : 'Còn thiếu để đạt 100%'}
+              </div>
+              <div
+                className={`text-2xl font-bold font-mono tabular-nums mt-1 ${
+                  personalKpiStats.realizedSales >= personalKpiStats.targetSales
+                    ? 'text-emerald-700'
+                    : 'text-amber-700'
+                }`}
+              >
+                {personalKpiStats.realizedSales >= personalKpiStats.targetSales ? '+' : ''}
+                {formatVND(
+                  Math.abs(personalKpiStats.realizedSales - personalKpiStats.targetSales)
+                )}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">
+                Tính trên đơn đã giao trừ hoàn trả
+              </div>
+            </div>
+          </div>
+
+          {/* Biểu đồ KPI 12 tháng trong năm */}
+          <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">
+                  Biểu đồ Doanh số các tháng Năm {kpiYear}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Bấm vào cột tháng bất kỳ để lọc chi tiết nhóm hàng của tháng đó
+                </p>
+              </div>
+              <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-[#31C3E3]" />
+                  Đã đạt
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-slate-300" />
+                  Tổng đặt
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-4">
+              <div className="grid grid-cols-12 gap-1.5 sm:gap-2 items-end h-48">
+                {personalKpiStats.monthlySeries.map((pt) => {
+                  const bookedH = Math.max(
+                    pt.booked > 0 ? 6 : 2,
+                    Math.round((pt.booked / maxKpiChartVal) * 100)
+                  );
+                  const realizedH = Math.max(
+                    pt.realized > 0 ? 6 : 0,
+                    Math.round((pt.realized / maxKpiChartVal) * 100)
+                  );
+                  const activeM = kpiMonth === pt.monthKey;
+                  return (
+                    <button
+                      key={pt.monthKey}
+                      type="button"
+                      title={`${pt.label}/${kpiYear}: Đã đạt ${formatVND(
+                        pt.realized
+                      )} / Đặt ${formatVND(pt.booked)} (Chỉ tiêu: ${formatVND(pt.target)} — ${pt.pct}%)`}
+                      onClick={() => setKpiMonth(pt.monthKey)}
+                      className={`h-full flex flex-col justify-end rounded-lg p-1 cursor-pointer transition-colors ${
+                        activeM ? 'bg-[#ECFBFE] ring-1 ring-[#31C3E3]' : 'hover:bg-white'
+                      }`}
+                    >
+                      <div className="w-full flex items-end justify-center gap-1 h-36">
+                        <div
+                          className="w-2 sm:w-3 rounded-t bg-slate-300"
+                          style={{ height: `${bookedH}%` }}
+                        />
+                        <div
+                          className="w-2 sm:w-3 rounded-t bg-[#31C3E3]"
+                          style={{ height: `${realizedH}%` }}
+                        />
+                      </div>
+                      <div className="mt-1.5 text-[11px] font-bold text-slate-800 text-center">
+                        {pt.label}
+                      </div>
+                      <div className="text-[10px] font-mono tabular-nums text-slate-500 text-center">
+                        {pt.pct}%
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </section>
+
+          {/* Tách riêng doanh số theo từng Nhóm hàng I..V & TBVS */}
+          <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <div className="p-4 border-b border-slate-200">
+              <h3 className="font-bold text-sm text-slate-900">
+                Chi tiết Doanh số tách riêng theo Nhóm hàng (
+                {kpiMonth === 'all' ? `Cả năm ${kpiYear}` : `Tháng ${kpiMonth}/${kpiYear}`})
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Phân tách Gạch kiến trúc (Nhóm I, II, III, IV, V) và Thiết bị vệ sinh
+              </p>
+            </div>
+
+            {/* Mobile Cards */}
+            <div className="md:hidden divide-y divide-slate-100">
+              {personalKpiStats.groupRows.map((row) => {
+                const sharePct =
+                  personalKpiStats.realizedSales > 0
+                    ? Math.round((row.realizedAmount / personalKpiStats.realizedSales) * 100)
+                    : 0;
+                return (
+                  <div key={row.key} className="p-4 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900">{row.label}</span>
+                      <span className="px-2 py-0.5 rounded border border-[#99E2F3] bg-[#ECFBFE] text-[#0C4A6E] font-mono font-bold">
+                        {sharePct}%
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 font-mono tabular-nums">
+                      <div>
+                        <span className="text-slate-500">SL đặt / đạt: </span>
+                        <strong className="text-slate-900">
+                          {row.bookedQty} / {row.realizedQty}
+                        </strong>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-slate-500">Đã đạt: </span>
+                        <strong className="text-emerald-700">
+                          {formatVND(row.realizedAmount)}
+                        </strong>
+                      </div>
+                    </div>
+                    <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-[#31C3E3]"
+                        style={{ width: `${Math.min(100, sharePct)}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-sm text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                    <th className="py-3 px-4">Nhóm hàng</th>
+                    <th className="py-3 px-4 text-right">SL Đã đặt</th>
+                    <th className="py-3 px-4 text-right">SL Đã giao</th>
+                    <th className="py-3 px-4 text-right">Doanh số đặt</th>
+                    <th className="py-3 px-4 text-right">Doanh số đã đạt</th>
+                    <th className="py-3 px-4 w-44">Tỷ trọng doanh số</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {personalKpiStats.groupRows.map((row) => {
+                    const sharePct =
+                      personalKpiStats.realizedSales > 0
+                        ? Math.round((row.realizedAmount / personalKpiStats.realizedSales) * 100)
+                        : 0;
+                    return (
+                      <tr key={row.key} className="hover:bg-slate-50">
+                        <td className="py-3 px-4 font-semibold text-slate-900">
+                          {row.label}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">
+                          {row.bookedQty}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
+                          {row.realizedQty}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">
+                          {formatVND(row.bookedAmount)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700">
+                          {formatVND(row.realizedAmount)}
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2">
+                            <div className="flex-1 h-2 rounded-full bg-slate-100 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-[#31C3E3]"
+                                style={{ width: `${Math.min(100, sharePct)}%` }}
+                              />
+                            </div>
+                            <span className="font-mono tabular-nums font-semibold text-slate-700 w-9 text-right">
+                              {sharePct}%
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  <tr className="bg-[#ECFBFE]/70 font-bold text-slate-900 border-t-2 border-[#99E2F3]">
+                    <td className="py-3 px-4">TỔNG CỘNG CÁ NHÂN</td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums">
+                      {personalKpiStats.groupRows.reduce((s, r) => s + r.bookedQty, 0)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums">
+                      {personalKpiStats.groupRows.reduce((s, r) => s + r.realizedQty, 0)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums">
+                      {formatVND(personalKpiStats.bookedSales)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-800">
+                      {formatVND(personalKpiStats.realizedSales)}
+                    </td>
+                    <td className="py-3 px-4 font-mono tabular-nums text-[#0C4A6E]">
+                      {personalKpiStats.targetPct}% KPI
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* Modal xử lý Mua thêm / Phiếu Bể vỡ / Phiếu Hoàn hàng 80% */}
       {editingOrder && (
@@ -1891,10 +2583,13 @@ export default function SalesOrderWorkspace({
                     {editingOrder.items.map((item) => {
                       const prod = productsById.get(item.product_id);
                       const lot = lotsById.get(item.lot_id);
+                      const itemUnit =
+                        prod?.unit_label ||
+                        (prod?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng');
                       return (
                         <option key={item.id} value={item.id}>
-                          {prod?.sku || 'SKU'} | Lô {lot?.lot_code || 'N/A'} ({item.qty_boxes} thùng |{' '}
-                          {formatVND(item.unit_price)}/thùng)
+                          {prod?.sku || 'SKU'} | Lô {lot?.lot_code || 'N/A'} ({item.qty_boxes}{' '}
+                          {itemUnit} | {formatVND(item.unit_price)}/{itemUnit})
                         </option>
                       );
                     })}
@@ -1905,7 +2600,15 @@ export default function SalesOrderWorkspace({
               <div className="space-y-3">
                 <div>
                   <label htmlFor="adjust-qty" className="text-xs font-medium text-slate-600">
-                    Số lượng (Thùng)
+                    Số lượng (
+                    {selectedOrderItem
+                      ? productsById.get(selectedOrderItem.product_id)?.unit_label ||
+                        (productsById.get(selectedOrderItem.product_id)?.product_category ===
+                        'sanitary_ware'
+                          ? 'Bộ'
+                          : 'Thùng')
+                      : 'Đơn vị'}
+                    )
                   </label>
                   <input
                     id="adjust-qty"
@@ -1945,7 +2648,7 @@ export default function SalesOrderWorkspace({
                   type="button"
                   disabled={submittingAction || !selectedOrderItem}
                   onClick={handleConfirmEditAction}
-                  className="w-full sm:w-auto min-h-[44px] px-5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="w-full sm:w-auto min-h-[44px] px-5 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] text-slate-950 font-semibold text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {submittingAction
                     ? 'Đang gửi...'
@@ -1956,6 +2659,90 @@ export default function SalesOrderWorkspace({
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal Xác nhận Hủy đơn hàng chưa xuất kho */}
+      {cancelTargetOrder && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/45 flex items-center justify-center p-4"
+          onClick={() => {
+            if (!cancellingOrder) setCancelTargetOrder(null);
+          }}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cancel-order-modal-title"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleConfirmCancelOrder}
+            className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-300"
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200">
+              <h3 id="cancel-order-modal-title" className="font-bold text-slate-900">
+                Hủy đơn hàng <span className="font-mono">{cancelTargetOrder.order_code}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCancelTargetOrder(null)}
+                disabled={cancellingOrder}
+                className="min-h-[44px] px-3 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Đóng
+              </button>
+            </div>
+
+            {cancelError && (
+              <div role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800">
+                {cancelError}
+              </div>
+            )}
+
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 space-y-1">
+              <div>
+                Khách hàng: <strong>{cancelTargetOrder.customer_name}</strong>
+              </div>
+              <div>
+                Tổng tiền: <strong className="font-mono">{formatVND(cancelTargetOrder.total_amount)}</strong>
+                {cancelTargetOrder.deposit_amount > 0
+                  ? ` (Sẽ hoàn cọc ${formatVND(cancelTargetOrder.deposit_amount)} vào Sổ Dòng tiền)`
+                  : ''}
+              </div>
+              <div>Hệ thống sẽ tự động nhả toàn bộ tồn kho đang giữ chỗ (reserved) của đơn này.</div>
+            </div>
+
+            <div>
+              <label htmlFor="cancel-order-reason" className="block text-xs font-medium text-slate-700">
+                Lý do hủy đơn (tùy chọn)
+              </label>
+              <input
+                id="cancel-order-reason"
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                disabled={cancellingOrder}
+                placeholder="VD: Khách đổi mẫu gạch khác / Hủy đơn nháp"
+                className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setCancelTargetOrder(null)}
+                disabled={cancellingOrder}
+                className="min-h-[44px] px-4 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                Giữ lại đơn
+              </button>
+              <button
+                type="submit"
+                disabled={cancellingOrder}
+                className="min-h-[44px] px-4 rounded-lg bg-red-600 hover:bg-red-700 disabled:bg-slate-200 text-white text-xs font-semibold cursor-pointer"
+              >
+                {cancellingOrder ? 'Đang hủy đơn...' : 'Xác nhận Hủy đơn'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

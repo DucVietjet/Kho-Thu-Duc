@@ -802,17 +802,17 @@ BEGIN
     END IF;
 
     IF (v_lot.qty_on_hand - v_lot.qty_reserved) < v_qty_boxes THEN
-      RAISE EXCEPTION 'Tồn kho khả dụng lô % chỉ còn % thùng, không đủ giữ % thùng',
+      RAISE EXCEPTION 'Tồn kho khả dụng lô % chỉ còn %, không đủ giữ %',
         v_lot.lot_code, GREATEST(0, v_lot.qty_on_hand - v_lot.qty_reserved), v_qty_boxes;
     END IF;
 
-    v_unit_price := COALESCE(
-      NULLIF((v_item->>'unit_price')::NUMERIC, 0),
-      CASE
-        WHEN v_invoice_type = 'store' OR v_customer_type IN ('contractor', 'designer', 'project') THEN v_product.contractor_price
-        ELSE v_product.retail_price
-      END
-    );
+    v_unit_price := CASE
+      WHEN (v_item ? 'unit_price') AND NULLIF(TRIM(COALESCE(v_item->>'unit_price', '')), '') IS NOT NULL
+        THEN (v_item->>'unit_price')::NUMERIC
+      WHEN v_invoice_type = 'store' OR v_customer_type IN ('contractor', 'designer', 'project')
+        THEN v_product.contractor_price
+      ELSE v_product.retail_price
+    END;
 
     IF v_unit_price < 0 THEN
       RAISE EXCEPTION 'Đơn giá sản phẩm không được âm';
@@ -886,6 +886,119 @@ BEGIN
     'customer_id', v_customer_id,
     'total_amount', v_total_amount,
     'total_weight_kg', v_total_weight_kg
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- A2. Hủy đơn hàng trước khi xuất kho & tự động nhả tồn kho đang giữ chỗ (qty_reserved)
+CREATE OR REPLACE FUNCTION public.cancel_branch_order(
+  p_order_id UUID,
+  p_actor_id UUID,
+  p_reason TEXT DEFAULT NULL
+)
+RETURNS VOID AS $$
+DECLARE
+  v_actor RECORD;
+  v_order RECORD;
+  v_item RECORD;
+  v_reason TEXT;
+  v_refund_method TEXT;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người hủy đơn hàng';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND is_active = true AND role::text IN ('branch_manager', 'sales');
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Bạn không có quyền hủy đơn hàng';
+  END IF;
+
+  SELECT * INTO v_order
+  FROM public.orders
+  WHERE id = p_order_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Không tìm thấy đơn hàng cần hủy';
+  END IF;
+
+  IF v_order.branch_id IS DISTINCT FROM v_actor.branch_id THEN
+    RAISE EXCEPTION 'Đơn hàng không thuộc chi nhánh của bạn';
+  END IF;
+
+  IF v_actor.role = 'sales' AND v_order.sales_id IS DISTINCT FROM p_actor_id THEN
+    RAISE EXCEPTION 'NVKD chỉ được hủy đơn hàng do mình phụ trách';
+  END IF;
+
+  IF v_order.status::text NOT IN ('draft_ai', 'pending_warehouse') THEN
+    RAISE EXCEPTION 'Chỉ có thể hủy đơn chưa xuất kho (trạng thái hiện tại: %)', v_order.status;
+  END IF;
+
+  FOR v_item IN
+    SELECT product_id, lot_id, SUM(qty_boxes)::INTEGER AS total_boxes
+    FROM public.order_items
+    WHERE order_id = p_order_id
+    GROUP BY product_id, lot_id
+    ORDER BY lot_id
+  LOOP
+    UPDATE public.tile_lots
+    SET qty_reserved = GREATEST(0, COALESCE(qty_reserved, 0) - v_item.total_boxes)
+    WHERE id = v_item.lot_id;
+  END LOOP;
+
+  v_reason := COALESCE(NULLIF(TRIM(COALESCE(p_reason, '')), ''), 'Hủy đơn hàng trước xuất kho');
+
+  UPDATE public.orders
+  SET status = 'cancelled',
+      notes = CASE
+        WHEN COALESCE(notes, '') = '' THEN '[Đã hủy] ' || v_reason
+        ELSE notes || ' | [Đã hủy] ' || v_reason
+      END,
+      updated_at = now()
+  WHERE id = p_order_id;
+
+  IF COALESCE(v_order.deposit_amount, 0) > 0 THEN
+    v_refund_method := COALESCE(
+      (
+        SELECT payment_method
+        FROM public.cashflow_transactions
+        WHERE order_id = p_order_id AND category = 'order_deposit' AND direction = 'in'
+        ORDER BY created_at DESC
+        LIMIT 1
+      ),
+      'bank_transfer'
+    );
+
+    INSERT INTO public.cashflow_transactions (
+      branch_id, direction, category, payment_method, amount, order_id, customer_id, collected_by, note, created_by
+    )
+    VALUES (
+      v_order.branch_id,
+      'out',
+      'order_deposit_refund',
+      v_refund_method,
+      v_order.deposit_amount,
+      p_order_id,
+      v_order.customer_id,
+      p_actor_id,
+      'Hoàn cọc do hủy đơn ' || v_order.order_code || ': ' || v_reason,
+      p_actor_id
+    );
+  END IF;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, old_data, new_data, reason)
+  VALUES (
+    v_order.branch_id,
+    p_actor_id,
+    'CANCEL_ORDER',
+    'orders',
+    p_order_id,
+    jsonb_build_object('status', v_order.status, 'total_amount', v_order.total_amount, 'deposit_amount', v_order.deposit_amount),
+    jsonb_build_object('status', 'cancelled'),
+    v_reason
   );
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
@@ -1263,6 +1376,10 @@ DECLARE
   v_profit_20 NUMERIC(15, 2) := 0;
   v_debt NUMERIC(15, 2) := 0;
   v_debt_credit NUMERIC(15, 2) := 0;
+  v_order_credit NUMERIC(15, 2) := 0;
+  v_rem_credit NUMERIC(15, 2) := 0;
+  v_other_order RECORD;
+  v_other_alloc NUMERIC(15, 2) := 0;
   v_cash_refund NUMERIC(15, 2) := 0;
 BEGIN
   IF auth.uid() IS NOT NULL AND p_manager_id IS DISTINCT FROM auth.uid() THEN
@@ -1475,10 +1592,44 @@ BEGIN
     END IF;
 
     IF v_debt_credit > 0 THEN
-      UPDATE public.orders
-      SET paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_debt_credit),
-          updated_at = now()
-      WHERE id = v_req.order_id;
+      v_order_credit := LEAST(
+        GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0)),
+        v_debt_credit
+      );
+      IF v_order_credit > 0 THEN
+        UPDATE public.orders
+        SET paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_order_credit),
+            updated_at = now()
+        WHERE id = v_req.order_id;
+      END IF;
+
+      v_rem_credit := v_debt_credit - v_order_credit;
+      IF v_rem_credit > 0 AND v_order.customer_id IS NOT NULL THEN
+        FOR v_other_order IN
+          SELECT id, total_amount, paid_amount
+          FROM public.orders
+          WHERE branch_id = v_req.branch_id
+            AND customer_id = v_order.customer_id
+            AND id <> v_req.order_id
+            AND status::text IN ('dispatched', 'in_transit', 'delivered')
+            AND COALESCE(total_amount, 0) > COALESCE(paid_amount, 0)
+          ORDER BY created_at ASC, id ASC
+          FOR UPDATE
+        LOOP
+          EXIT WHEN v_rem_credit <= 0;
+          v_other_alloc := LEAST(
+            v_rem_credit,
+            GREATEST(0, COALESCE(v_other_order.total_amount, 0) - COALESCE(v_other_order.paid_amount, 0))
+          );
+          IF v_other_alloc > 0 THEN
+            UPDATE public.orders
+            SET paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_other_alloc),
+                updated_at = now()
+            WHERE id = v_other_order.id;
+            v_rem_credit := v_rem_credit - v_other_alloc;
+          END IF;
+        END LOOP;
+      END IF;
     END IF;
 
     v_cash_refund := v_refund_80 - v_debt_credit;
@@ -1625,6 +1776,10 @@ DECLARE
   v_profit_20 NUMERIC(15, 2);
   v_debt NUMERIC(15, 2) := 0;
   v_debt_credit NUMERIC(15, 2) := 0;
+  v_order_credit NUMERIC(15, 2) := 0;
+  v_rem_credit NUMERIC(15, 2) := 0;
+  v_other_order RECORD;
+  v_other_alloc NUMERIC(15, 2) := 0;
   v_cash_refund NUMERIC(15, 2) := 0;
 BEGIN
   IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
@@ -1705,10 +1860,44 @@ BEGIN
   END IF;
 
   IF v_debt_credit > 0 THEN
-    UPDATE public.orders
-    SET paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_debt_credit),
-        updated_at = now()
-    WHERE id = p_order_id;
+    v_order_credit := LEAST(
+      GREATEST(0, COALESCE(v_order.total_amount, 0) - COALESCE(v_order.paid_amount, 0)),
+      v_debt_credit
+    );
+    IF v_order_credit > 0 THEN
+      UPDATE public.orders
+      SET paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_order_credit),
+          updated_at = now()
+      WHERE id = p_order_id;
+    END IF;
+
+    v_rem_credit := v_debt_credit - v_order_credit;
+    IF v_rem_credit > 0 AND v_order.customer_id IS NOT NULL THEN
+      FOR v_other_order IN
+        SELECT id, total_amount, paid_amount
+        FROM public.orders
+        WHERE branch_id = p_branch_id
+          AND customer_id = v_order.customer_id
+          AND id <> p_order_id
+          AND status::text IN ('dispatched', 'in_transit', 'delivered')
+          AND COALESCE(total_amount, 0) > COALESCE(paid_amount, 0)
+        ORDER BY created_at ASC, id ASC
+        FOR UPDATE
+      LOOP
+        EXIT WHEN v_rem_credit <= 0;
+        v_other_alloc := LEAST(
+          v_rem_credit,
+          GREATEST(0, COALESCE(v_other_order.total_amount, 0) - COALESCE(v_other_order.paid_amount, 0))
+        );
+        IF v_other_alloc > 0 THEN
+          UPDATE public.orders
+          SET paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_other_alloc),
+              updated_at = now()
+          WHERE id = v_other_order.id;
+          v_rem_credit := v_rem_credit - v_other_alloc;
+        END IF;
+      END LOOP;
+    END IF;
   END IF;
 
   v_cash_refund := v_refund_80 - v_debt_credit;
@@ -1772,7 +1961,7 @@ BEGIN
   WHERE id = p_actor_id
     AND branch_id = p_branch_id
     AND is_active = true
-    AND role IN ('sales', 'branch_manager');
+    AND role::text IN ('sales', 'branch_manager', 'accountant');
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Bạn không có quyền thu công nợ khách hàng';
@@ -2283,7 +2472,7 @@ BEGIN
   END IF;
 
   v_unit_price := CASE
-    WHEN v_customer_type IN ('contractor', 'designer', 'project') THEN v_product.contractor_price
+    WHEN v_order.invoice_type = 'store' OR v_customer_type IN ('contractor', 'designer', 'project') THEN v_product.contractor_price
     ELSE v_product.retail_price
   END;
   v_line_total := ROUND(p_qty_boxes * v_unit_price, 0);
@@ -2513,13 +2702,20 @@ BEGIN
   v_target := GREATEST(0, COALESCE(p_monthly_target, 0));
 
   IF p_branch_id IS NOT NULL AND v_code = '' AND v_name = '' THEN
-    SELECT id INTO v_branch_id FROM public.branches WHERE id = p_branch_id;
+    SELECT id, code, name, COALESCE(monthly_target, 0)
+    INTO v_branch_id, v_code, v_name, v_target
+    FROM public.branches
+    WHERE id = p_branch_id;
     IF NOT FOUND THEN
       RAISE EXCEPTION 'Không tìm thấy chi nhánh đã chọn';
     END IF;
   ELSIF p_branch_id IS NOT NULL THEN
     IF v_code = '' OR v_name = '' THEN
       RAISE EXCEPTION 'Vui lòng nhập đầy đủ Mã chi nhánh và Tên chi nhánh';
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM public.branches WHERE code = v_code AND id <> p_branch_id) THEN
+      RAISE EXCEPTION 'Mã chi nhánh % đã được chi nhánh khác sử dụng', v_code;
     END IF;
 
     UPDATE public.branches
@@ -2611,7 +2807,8 @@ BEGIN
   END IF;
 
   SELECT (
-    EXISTS (SELECT 1 FROM public.order_items WHERE product_id = p_product_id)
+    EXISTS (SELECT 1 FROM public.tile_lots WHERE product_id = p_product_id)
+    OR EXISTS (SELECT 1 FROM public.order_items WHERE product_id = p_product_id)
     OR EXISTS (SELECT 1 FROM public.inventory_transactions WHERE product_id = p_product_id)
     OR EXISTS (SELECT 1 FROM public.return_records WHERE product_id = p_product_id)
     OR EXISTS (SELECT 1 FROM public.adjustment_requests WHERE product_id = p_product_id)
@@ -3282,6 +3479,9 @@ $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 REVOKE ALL ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID, TEXT) TO authenticated, service_role;
 
+REVOKE ALL ON FUNCTION public.cancel_branch_order(UUID, UUID, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.cancel_branch_order(UUID, UUID, TEXT) TO authenticated, service_role;
+
 REVOKE ALL ON FUNCTION public.confirm_warehouse_export(UUID, UUID, UUID) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.confirm_warehouse_export(UUID, UUID, UUID) TO authenticated, service_role;
 
@@ -3449,6 +3649,9 @@ DROP POLICY IF EXISTS "Accountant reads branch expenses" ON branch_expenses;
 DROP POLICY IF EXISTS "Accountant reads branch cashflow" ON cashflow_transactions;
 DROP POLICY IF EXISTS "Accountant reads branch audit_logs" ON audit_logs;
 DROP POLICY IF EXISTS "Accountant reads branch return_records" ON return_records;
+DROP POLICY IF EXISTS "Accountant reads branch profiles" ON user_profiles;
+DROP POLICY IF EXISTS "Accountant reads branch adjustment_requests" ON adjustment_requests;
+DROP POLICY IF EXISTS "Sales & Accountant read branch PODs" ON delivery_pods;
 
 -- 18.1 branches
 DROP POLICY IF EXISTS "Manager inserts branches" ON branches;
@@ -3478,6 +3681,14 @@ CREATE POLICY "Manager reads branch and pending profiles"
   ON user_profiles FOR SELECT TO authenticated
   USING (
     public.current_user_role() = 'branch_manager'
+    AND (branch_id = public.current_user_branch_id() OR branch_id IS NULL)
+  );
+
+CREATE POLICY "Accountant reads branch profiles"
+  ON user_profiles FOR SELECT TO authenticated
+  USING (
+    public.current_user_role()::text = 'accountant'
+    AND branch_id = public.current_user_branch_id()
   );
 
 CREATE POLICY "Warehouse reads active branch drivers"
@@ -3485,7 +3696,7 @@ CREATE POLICY "Warehouse reads active branch drivers"
   USING (
     public.current_user_role() = 'warehouse'
     AND branch_id = public.current_user_branch_id()
-    AND role IN ('driver', 'branch_manager')
+    AND role::text IN ('driver', 'sales', 'branch_manager')
     AND is_active = true
   );
 
@@ -3493,9 +3704,11 @@ CREATE POLICY "Manager updates branch and pending profiles"
   ON user_profiles FOR UPDATE TO authenticated
   USING (
     public.current_user_role() = 'branch_manager'
+    AND (branch_id = public.current_user_branch_id() OR branch_id IS NULL)
   )
   WITH CHECK (
     public.current_user_role() = 'branch_manager'
+    AND (branch_id = public.current_user_branch_id() OR branch_id IS NULL)
   );
 
 -- 18.2b staff_invitations
@@ -3723,7 +3936,7 @@ CREATE POLICY "Manager accesses branch inventory_transactions"
 
 CREATE POLICY "Warehouse & Sales read branch inventory_transactions"
   ON inventory_transactions FOR SELECT TO authenticated
-  USING (public.current_user_role() IN ('warehouse', 'sales') AND branch_id = public.current_user_branch_id());
+  USING (public.current_user_role()::text IN ('warehouse', 'sales', 'accountant') AND branch_id = public.current_user_branch_id());
 
 CREATE POLICY "Warehouse inserts branch inventory_transactions"
   ON inventory_transactions FOR INSERT TO authenticated
@@ -3766,7 +3979,7 @@ CREATE POLICY "Driver reads assigned PODs"
 CREATE POLICY "Sales reads own order PODs"
   ON delivery_pods FOR SELECT TO authenticated
   USING (
-    public.current_user_role() = 'sales'
+    public.current_user_role()::text IN ('sales', 'accountant')
     AND EXISTS (
       SELECT 1 FROM public.orders o
       WHERE o.id = delivery_pods.order_id
@@ -3792,7 +4005,7 @@ CREATE POLICY "Manager manages branch adjustment_requests"
 
 CREATE POLICY "Warehouse reads branch adjustment_requests"
   ON adjustment_requests FOR SELECT TO authenticated
-  USING (public.current_user_role() = 'warehouse' AND branch_id = public.current_user_branch_id());
+  USING (public.current_user_role()::text IN ('warehouse', 'accountant') AND branch_id = public.current_user_branch_id());
 
 -- 18.9b monthly_sales_targets, tax_records & expense_requests
 CREATE POLICY "Active users read branch monthly targets"

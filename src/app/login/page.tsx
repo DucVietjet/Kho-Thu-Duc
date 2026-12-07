@@ -83,7 +83,7 @@ export default function LoginPage() {
               Quản Lý Kho & Chi Nhánh
             </h1>
             <p className="text-xs text-slate-600 mt-0.5">
-              Hệ thống vận hành ngành Gạch Ốp Tường
+              Hệ thống Vận hành Kho Gạch & Thiết bị Vệ sinh
             </p>
           </div>
         </div>

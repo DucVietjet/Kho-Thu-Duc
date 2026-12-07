@@ -32,11 +32,12 @@ export interface BranchReportExportParams {
 
 function parseYearMonthParts(dateStr?: string): { year: string; monthNum: number } | null {
   if (!dateStr) return null;
-  const dateOnly = /^(\d{4})-(\d{2})(?:-\d{2})?/.exec(dateStr.trim());
+  const trimmed = dateStr.trim();
+  const dateOnly = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/.exec(trimmed);
   if (dateOnly) {
     return { year: dateOnly[1], monthNum: Number(dateOnly[2]) };
   }
-  const d = new Date(dateStr);
+  const d = new Date(trimmed);
   if (Number.isNaN(d.getTime())) return null;
   return { year: String(d.getFullYear()), monthNum: d.getMonth() + 1 };
 }
@@ -388,6 +389,7 @@ export function buildBranchReportWorkbook(params: BranchReportExportParams): XLS
 
   const soldByProduct = new Map<string, { qty: number; revenue: number }>();
   for (const ord of periodOrders) {
+    if (ord.status !== 'delivered') continue;
     for (const item of ord.items) {
       if (item.item_type === 'breakage_replacement') continue;
       const prev = soldByProduct.get(item.product_id) || { qty: 0, revenue: 0 };

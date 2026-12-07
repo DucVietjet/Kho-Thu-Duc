@@ -184,7 +184,9 @@ export default function QrLabelModal({
                   {product.name}
                 </div>
                 <div className="text-xs text-slate-600 font-mono tabular-nums">
-                  {product.size_label} | {product.sqm_per_box} m²/thùng | {product.pieces_per_box} viên/thùng
+                  {product.product_category === 'sanitary_ware'
+                    ? `${product.size_label} | ĐVT: ${product.unit_label || 'Bộ'} | ${product.weight_kg_per_box} kg`
+                    : `${product.size_label} | ${product.sqm_per_box} m²/${product.unit_label || 'thùng'} | ${product.pieces_per_box} viên`}
                 </div>
               </div>
             </div>

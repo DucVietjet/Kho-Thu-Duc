@@ -75,6 +75,14 @@ interface WarehouseWorkspaceProps {
     sourceType: 'import_purchase' | 'import_transfer',
     note: string
   ) => Promise<void> | void;
+  onImportNewLot?: (
+    productId: string,
+    lotCode: string,
+    shadeTone: string,
+    qtyBoxes: number,
+    sourceType: 'import_purchase' | 'import_transfer',
+    note: string
+  ) => Promise<void> | void;
   onStocktakeAdjust: (
     lotId: string,
     actualQty: number,
@@ -348,6 +356,7 @@ export default function WarehouseWorkspace({
   readOnlyInventory = false,
   onConfirmExport,
   onImportStock,
+  onImportNewLot,
   onStocktakeAdjust,
   onSaveProduct,
   onDeleteProduct,
@@ -383,6 +392,10 @@ export default function WarehouseWorkspace({
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Nhập kho
+  const [importModeType, setImportModeType] = useState<'existing_lot' | 'new_lot'>('existing_lot');
+  const [importProductId, setImportProductId] = useState('');
+  const [importNewLotCode, setImportNewLotCode] = useState('');
+  const [importNewShadeTone, setImportNewShadeTone] = useState('Tone S1 / Cal 01');
   const [importLotId, setImportLotId] = useState(lots[0]?.id || '');
   const [importQty, setImportQty] = useState(20);
   const [importSource, setImportSource] = useState<'import_purchase' | 'import_transfer'>(
@@ -608,14 +621,38 @@ export default function WarehouseWorkspace({
 
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectiveImportLotId || importQty <= 0) return;
+    if (importQty <= 0) return;
     setActionError(null);
     setImportingStock(true);
     try {
-      await onImportStock(effectiveImportLotId, importQty, importSource, importNote.trim());
-      setImportQty(20);
+      if (importModeType === 'new_lot' && onImportNewLot) {
+        const targetProductId = importProductId || products[0]?.id || '';
+        const cleanLotCode = importNewLotCode.trim().toUpperCase();
+        if (!targetProductId || !cleanLotCode) {
+          setActionError('Vui lòng chọn mã hàng và nhập mã lô mới.');
+          setImportingStock(false);
+          return;
+        }
+        await onImportNewLot(
+          targetProductId,
+          cleanLotCode,
+          importNewShadeTone.trim() || 'Tone S1 / Cal 01',
+          importQty,
+          importSource,
+          importNote.trim()
+        );
+        setImportNewLotCode('');
+        setImportQty(20);
+      } else {
+        if (!effectiveImportLotId) {
+          setImportingStock(false);
+          return;
+        }
+        await onImportStock(effectiveImportLotId, importQty, importSource, importNote.trim());
+        setImportQty(20);
+      }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Không thể nhập kho lô gạch.');
+      setActionError(err instanceof Error ? err.message : 'Không thể nhập kho lô hàng.');
     } finally {
       setImportingStock(false);
     }
@@ -832,6 +869,9 @@ export default function WarehouseWorkspace({
         productId: product.id,
         sku: product.sku,
         name: product.name,
+        product_category: product.product_category,
+        product_group: product.product_group,
+        unit_label: product.unit_label,
         size_label: product.size_label,
         material: product.material,
         surface: product.surface,
@@ -844,7 +884,7 @@ export default function WarehouseWorkspace({
         is_active: true,
       });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Không thể khôi phục mã gạch.');
+      setActionError(err instanceof Error ? err.message : 'Không thể khôi phục mã hàng.');
     } finally {
       setDeletingProductId(null);
     }
@@ -1074,7 +1114,9 @@ export default function WarehouseWorkspace({
                               <span className="font-mono">{prod?.sku || 'SKU'}</span> | Lô{' '}
                               <span className="font-mono">{lot?.lot_code || 'N/A'}</span>:{' '}
                               <strong className="font-mono tabular-nums">
-                                {item.qty_boxes} thùng
+                                {item.qty_boxes}{' '}
+                                {prod?.unit_label ||
+                                  (prod?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng')}
                               </strong>{' '}
                               (Kho: <span className="font-mono tabular-nums">{lot?.qty_on_hand ?? 0}</span>)
                             </span>
@@ -1166,7 +1208,11 @@ export default function WarehouseWorkspace({
                                       </span>{' '}
                                       | Lô <span className="font-mono">{lot?.lot_code || 'N/A'}</span>:{' '}
                                       <strong className="font-mono tabular-nums">
-                                        {item.qty_boxes} thùng
+                                        {item.qty_boxes}{' '}
+                                        {prod?.unit_label ||
+                                          (prod?.product_category === 'sanitary_ware'
+                                            ? 'bộ'
+                                            : 'thùng')}
                                       </strong>{' '}
                                       (Kho còn:{' '}
                                       <span className="font-mono tabular-nums">
@@ -1232,7 +1278,7 @@ export default function WarehouseWorkspace({
                 onChange={(e) => setOnlyLowStock(e.target.checked)}
                 className="w-4 h-4 rounded border-slate-300 cursor-pointer"
               />
-              <span>Chỉ hiện lô lẻ / sắp hết (≤ 20 thùng)</span>
+              <span>Chỉ hiện lô lẻ / sắp hết (≤ 20 đơn vị)</span>
             </label>
           </div>
 
@@ -1368,7 +1414,9 @@ export default function WarehouseWorkspace({
                                   isLow ? 'text-red-600' : 'text-emerald-700'
                                 }`}
                               >
-                                {available} thùng
+                                {available}{' '}
+                                {prod?.unit_label ||
+                                  (prod?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng')}
                               </span>
                               {isLow && (
                                 <span
@@ -1445,35 +1493,131 @@ export default function WarehouseWorkspace({
               </select>
             </div>
 
-            <div>
-              <label htmlFor="import-lot" className="block text-xs font-medium text-slate-600">
-                Chọn Lô gạch
-              </label>
-              <select
-                id="import-lot"
-                value={effectiveImportLotId}
-                onChange={(e) => setImportLotId(e.target.value)}
-                disabled={activeImportLots.length === 0}
-                className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-xs bg-white cursor-pointer disabled:bg-slate-100"
-              >
-                {activeImportLots.length === 0 ? (
-                  <option value="">Chưa có lô gạch đang bán nào</option>
-                ) : (
-                  activeImportLots.map((l) => {
-                    const prod = productsById.get(l.product_id);
-                    return (
-                      <option key={l.id} value={l.id}>
-                        {prod?.sku || 'SKU'} | {l.lot_code} (Tồn: {l.qty_on_hand})
+            {onImportNewLot && (
+              <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setImportModeType('existing_lot')}
+                  className={`min-h-[36px] px-2 rounded-md text-xs font-semibold cursor-pointer ${
+                    importModeType === 'existing_lot'
+                      ? 'bg-[#31C3E3] text-slate-950'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Nhập vào lô sẵn
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportModeType('new_lot');
+                    if (!importProductId && products[0]) {
+                      setImportProductId(products[0].id);
+                    }
+                  }}
+                  className={`min-h-[36px] px-2 rounded-md text-xs font-semibold cursor-pointer ${
+                    importModeType === 'new_lot'
+                      ? 'bg-[#31C3E3] text-slate-950'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Tạo lô mới
+                </button>
+              </div>
+            )}
+
+            {importModeType === 'new_lot' && onImportNewLot ? (
+              <div className="space-y-3">
+                <div>
+                  <label htmlFor="import-new-product" className="block text-xs font-medium text-slate-600">
+                    Chọn Sản phẩm *
+                  </label>
+                  <select
+                    id="import-new-product"
+                    value={importProductId || products[0]?.id || ''}
+                    onChange={(e) => setImportProductId(e.target.value)}
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-xs bg-white cursor-pointer"
+                  >
+                    {products.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.sku} — {p.name} ({p.unit_label || 'Thùng'})
                       </option>
-                    );
-                  })
-                )}
-              </select>
-            </div>
+                    ))}
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="import-new-lotcode" className="block text-xs font-medium text-slate-600">
+                      Mã lô mới *
+                    </label>
+                    <input
+                      id="import-new-lotcode"
+                      required
+                      value={importNewLotCode}
+                      onChange={(e) => setImportNewLotCode(e.target.value.toUpperCase())}
+                      placeholder="VD: LOT-26F9"
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-2.5 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="import-new-shade" className="block text-xs font-medium text-slate-600">
+                      Tone màu
+                    </label>
+                    <input
+                      id="import-new-shade"
+                      value={importNewShadeTone}
+                      onChange={(e) => setImportNewShadeTone(e.target.value)}
+                      placeholder="Tone S1"
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-2.5 text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="import-lot" className="block text-xs font-medium text-slate-600">
+                  Chọn Lô hàng
+                </label>
+                <select
+                  id="import-lot"
+                  value={effectiveImportLotId}
+                  onChange={(e) => setImportLotId(e.target.value)}
+                  disabled={activeImportLots.length === 0}
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-xs bg-white cursor-pointer disabled:bg-slate-100"
+                >
+                  {activeImportLots.length === 0 ? (
+                    <option value="">Chưa có lô hàng đang bán nào</option>
+                  ) : (
+                    activeImportLots.map((l) => {
+                      const prod = productsById.get(l.product_id);
+                      const u =
+                        prod?.unit_label ||
+                        (prod?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng');
+                      return (
+                        <option key={l.id} value={l.id}>
+                          {prod?.sku || 'SKU'} | {l.lot_code} (Tồn: {l.qty_on_hand} {u})
+                        </option>
+                      );
+                    })
+                  )}
+                </select>
+              </div>
+            )}
 
             <div>
               <label htmlFor="import-qty" className="block text-xs font-medium text-slate-600">
-                Số lượng nhập (Thùng)
+                Số lượng nhập (
+                {(() => {
+                  const targetProdId =
+                    importModeType === 'new_lot'
+                      ? importProductId || products[0]?.id
+                      : lotsById.get(effectiveImportLotId)?.product_id;
+                  const p = targetProdId ? productsById.get(targetProdId) : undefined;
+                  return (
+                    p?.unit_label ||
+                    (p?.product_category === 'sanitary_ware' ? 'Bộ' : 'Thùng')
+                  );
+                })()}
+                )
               </label>
               <input
                 id="import-qty"
@@ -1499,8 +1643,13 @@ export default function WarehouseWorkspace({
 
             <button
               type="submit"
-              disabled={!effectiveImportLotId || importingStock}
-              className="w-full min-h-[44px] rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white font-semibold text-xs cursor-pointer disabled:cursor-not-allowed"
+              disabled={
+                importingStock ||
+                (importModeType === 'existing_lot'
+                  ? !effectiveImportLotId
+                  : !importNewLotCode.trim())
+              }
+              className="w-full min-h-[44px] rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] disabled:bg-slate-200 disabled:text-slate-500 text-slate-950 font-semibold text-xs cursor-pointer disabled:cursor-not-allowed"
             >
               {importingStock ? 'Đang ghi nhận nhập kho...' : 'Xác nhận Nhập kho'}
             </button>
@@ -1622,12 +1771,29 @@ export default function WarehouseWorkspace({
 
             <div className="text-xs text-slate-600">
               Tồn hệ thống hiện tại:{' '}
-              <strong className="font-mono tabular-nums">{adjustLot.qty_on_hand} thùng</strong>
+              <strong className="font-mono tabular-nums">
+                {adjustLot.qty_on_hand}{' '}
+                {(() => {
+                  const p = productsById.get(adjustLot.product_id);
+                  return (
+                    p?.unit_label ||
+                    (p?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng')
+                  );
+                })()}
+              </strong>
             </div>
 
             <div>
               <label htmlFor="adjust-actual-qty" className="block text-xs font-medium text-slate-600">
-                Số lượng đếm thực tế (Thùng)
+                Số lượng đếm thực tế (
+                {(() => {
+                  const p = productsById.get(adjustLot.product_id);
+                  return (
+                    p?.unit_label ||
+                    (p?.product_category === 'sanitary_ware' ? 'Bộ' : 'Thùng')
+                  );
+                })()}
+                )
               </label>
               <input
                 id="adjust-actual-qty"
@@ -1640,7 +1806,14 @@ export default function WarehouseWorkspace({
               <div className="text-xs mt-1 text-slate-500">
                 Chênh lệch:{' '}
                 <strong className="font-mono tabular-nums">
-                  {actualQty - adjustLot.qty_on_hand} thùng
+                  {actualQty - adjustLot.qty_on_hand}{' '}
+                  {(() => {
+                    const p = productsById.get(adjustLot.product_id);
+                    return (
+                      p?.unit_label ||
+                      (p?.product_category === 'sanitary_ware' ? 'bộ' : 'thùng')
+                    );
+                  })()}
                 </strong>
               </div>
             </div>
@@ -1995,7 +2168,11 @@ export default function WarehouseWorkspace({
                               </td>
                             )}
                             <td className="py-3 px-4 text-right text-xs font-mono tabular-nums">
-                              <div className="font-bold text-slate-900">{stock.onHand} thùng</div>
+                              <div className="font-bold text-slate-900">
+                                {stock.onHand}{' '}
+                                {prod.unit_label ||
+                                  (prod.product_category === 'sanitary_ware' ? 'bộ' : 'thùng')}
+                              </div>
                               <div className="text-slate-500 mt-0.5">{stock.lotCount} lô</div>
                             </td>
                             <td className="py-3 px-4">
@@ -2405,7 +2582,7 @@ export default function WarehouseWorkspace({
                   </div>
                   <div>
                     <label htmlFor="prod-init-qty" className="block font-medium text-slate-600">
-                      Số lượng (Thùng)
+                      Số lượng ({formUnitLabel || (formCategory === 'sanitary_ware' ? 'Bộ' : 'Thùng')})
                     </label>
                     <input
                       id="prod-init-qty"

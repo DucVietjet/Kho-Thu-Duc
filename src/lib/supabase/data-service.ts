@@ -341,6 +341,7 @@ function mapStaffInvitationRow(row: Record<string, unknown>): StaffInvitation {
   const rawRole = String(row.role ?? 'sales');
   const role: Exclude<UserRole, 'pending'> =
     rawRole === 'branch_manager' ||
+    rawRole === 'accountant' ||
     rawRole === 'sales' ||
     rawRole === 'warehouse' ||
     rawRole === 'driver'
@@ -1417,7 +1418,8 @@ export async function bulkUpsertProducts(rows: BulkProductUpsertInput[]): Promis
         row.contractor_price !== undefined ? Number(row.contractor_price) : retailPrice;
       const category = row.product_category;
       const group = row.product_group;
-      const unitLabel = row.unit_label?.trim();
+      const isSanitary = category === 'sanitary_ware';
+      const unitLabel = row.unit_label?.trim() || (isSanitary ? 'Bộ' : undefined);
       insertRows.push({
         sku: row.sku,
         name: cleanName,
@@ -1425,11 +1427,11 @@ export async function bulkUpsertProducts(rows: BulkProductUpsertInput[]): Promis
         ...(group !== undefined ? { product_group: group } : {}),
         ...(unitLabel ? { unit_label: unitLabel } : {}),
         size_label: row.size_label?.trim() || 'Chưa rõ',
-        material: row.material?.trim() || 'Porcelain',
-        surface: row.surface?.trim() || 'Bóng kiếng',
-        sqm_per_box: row.sqm_per_box !== undefined ? Number(row.sqm_per_box) : 1.44,
+        material: row.material?.trim() || (isSanitary ? 'Sứ vệ sinh' : 'Porcelain'),
+        surface: row.surface?.trim() || (isSanitary ? 'Men nano' : 'Bóng kiếng'),
+        sqm_per_box: row.sqm_per_box !== undefined ? Number(row.sqm_per_box) : isSanitary ? 1 : 1.44,
         pieces_per_box:
-          row.pieces_per_box !== undefined ? Math.trunc(Number(row.pieces_per_box)) : 4,
+          row.pieces_per_box !== undefined ? Math.trunc(Number(row.pieces_per_box)) : isSanitary ? 1 : 4,
         weight_kg_per_box:
           row.weight_kg_per_box !== undefined ? Number(row.weight_kg_per_box) : 28.5,
         retail_price: retailPrice,
@@ -1639,9 +1641,12 @@ export async function bulkUpsertCustomers(
     name: string;
     phone: string;
     address: string | null;
+    tax_code: string | null;
+    contact_name: string | null;
     customer_type: CustomerType;
     assigned_sales_id: string | null;
     external_ref_id: string | null;
+    is_active: boolean;
     debt_balance: number;
   }> = [];
   const updateTasks: Array<{
@@ -1657,9 +1662,12 @@ export async function bulkUpsertCustomers(
         name: row.name.trim(),
         phone: row.phone,
         address: row.address?.trim() || null,
+        tax_code: row.tax_code?.trim() || null,
+        contact_name: row.contact_name?.trim() || null,
         customer_type: row.customer_type || 'homeowner',
         assigned_sales_id: row.assigned_sales_id ?? null,
         external_ref_id: row.external_ref_id?.trim() || null,
+        is_active: row.is_active ?? true,
         debt_balance: 0,
       });
       continue;
@@ -1671,6 +1679,12 @@ export async function bulkUpsertCustomers(
     }
     if (row.address !== undefined && row.address !== null && row.address.trim() !== '') {
       patch.address = row.address.trim();
+    }
+    if (row.tax_code !== undefined && row.tax_code !== null && row.tax_code.trim() !== '') {
+      patch.tax_code = row.tax_code.trim();
+    }
+    if (row.contact_name !== undefined && row.contact_name !== null && row.contact_name.trim() !== '') {
+      patch.contact_name = row.contact_name.trim();
     }
     if (row.customer_type !== undefined) {
       patch.customer_type = row.customer_type;
@@ -1684,6 +1698,9 @@ export async function bulkUpsertCustomers(
       row.external_ref_id.trim() !== ''
     ) {
       patch.external_ref_id = row.external_ref_id.trim();
+    }
+    if (row.is_active !== undefined) {
+      patch.is_active = row.is_active;
     }
 
     updateTasks.push({ existing, patch });
@@ -1774,6 +1791,24 @@ export async function addOrderAddonItemRpc(input: AddOrderAddonItemInput): Promi
   });
 
   throwIfError(error, 'Không thể bổ sung gạch vào đơn hàng');
+}
+
+/**
+ * Hủy đơn hàng chưa xuất kho và tự động giải phóng tồn kho giữ chỗ (qty_reserved) qua RPC.
+ */
+export async function cancelBranchOrderRpc(
+  orderId: string,
+  actorId: string,
+  reason?: string | null
+): Promise<void> {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('cancel_branch_order', {
+    p_order_id: orderId,
+    p_actor_id: actorId,
+    p_reason: reason?.trim() || null,
+  });
+
+  throwIfError(error, 'Không thể hủy đơn hàng');
 }
 
 /**
@@ -2007,8 +2042,22 @@ export async function saveTileProduct(input: SaveTileProductInput): Promise<Tile
         : 'I';
   const unitLabel = input.unit_label?.trim() || (category === 'sanitary_ware' ? 'Bộ' : 'Thùng');
 
-  const savedProducts = await bulkUpsertProducts([
-    {
+  let saved: TileProduct | undefined;
+
+  if (input.productId) {
+    const supabase = createClient();
+    const { data: conflict } = await supabase
+      .from('products')
+      .select('id')
+      .eq('sku', cleanSku)
+      .neq('id', input.productId)
+      .maybeSingle();
+
+    if (conflict) {
+      throw new Error(`Mã SKU "${cleanSku}" đã tồn tại ở sản phẩm khác.`);
+    }
+
+    const patch: Record<string, unknown> = {
       sku: cleanSku,
       name: cleanName,
       product_category: category,
@@ -2022,12 +2071,59 @@ export async function saveTileProduct(input: SaveTileProductInput): Promise<Tile
       weight_kg_per_box: input.weight_kg_per_box,
       retail_price: input.retail_price,
       contractor_price: input.contractor_price,
-      ...(input.cost_price !== undefined ? { cost_price: input.cost_price } : {}),
-      is_active: input.is_active ?? true,
-    },
-  ]);
+      ...(input.is_active !== undefined ? { is_active: input.is_active } : {}),
+    };
 
-  const saved = savedProducts[0];
+    const { data: updatedRow, error: updErr } = await supabase
+      .from('products')
+      .update(patch)
+      .eq('id', input.productId)
+      .select('*')
+      .single();
+
+    throwIfError(updErr, 'Không thể cập nhật thông tin sản phẩm');
+
+    const resolvedCost = input.cost_price;
+    if (input.cost_price !== undefined) {
+      const { error: costErr } = await supabase
+        .from('product_costs')
+        .upsert(
+          [
+            {
+              product_id: input.productId,
+              cost_price: Math.max(0, Number(input.cost_price) || 0),
+              updated_at: new Date().toISOString(),
+            },
+          ],
+          { onConflict: 'product_id' }
+        );
+      throwIfError(costErr, 'Không thể cập nhật giá vốn sản phẩm');
+    }
+
+    saved = mapProductRow(updatedRow as Record<string, unknown>, resolvedCost);
+  } else {
+    const savedProducts = await bulkUpsertProducts([
+      {
+        sku: cleanSku,
+        name: cleanName,
+        product_category: category,
+        product_group: group,
+        unit_label: unitLabel,
+        size_label: cleanSize,
+        material: input.material.trim() || (category === 'sanitary_ware' ? 'Sứ vệ sinh' : 'Porcelain'),
+        surface: input.surface.trim() || (category === 'sanitary_ware' ? 'Men nano' : 'Bóng kiếng'),
+        sqm_per_box: input.sqm_per_box,
+        pieces_per_box: Math.max(1, Math.trunc(input.pieces_per_box)),
+        weight_kg_per_box: input.weight_kg_per_box,
+        retail_price: input.retail_price,
+        contractor_price: input.contractor_price,
+        ...(input.cost_price !== undefined ? { cost_price: input.cost_price } : {}),
+        is_active: input.is_active ?? true,
+      },
+    ]);
+    saved = savedProducts[0];
+  }
+
   if (!saved) {
     throw new Error('Không nhận được dữ liệu mã gạch sau khi lưu.');
   }
@@ -2047,7 +2143,7 @@ export async function saveTileProduct(input: SaveTileProductInput): Promise<Tile
         },
       ],
       input.actorId,
-      `Khởi tạo lô ${cleanLot} khi thêm mã gạch ${cleanSku}`,
+      `Khởi tạo lô ${cleanLot} khi lưu mã hàng ${cleanSku}`,
       'import_purchase'
     );
   }

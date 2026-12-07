@@ -471,8 +471,9 @@ export default function QrScannerModal({
                   </div>
                   <div className="text-xs text-slate-600 font-mono tabular-nums">
                     {scanResult.product.material} | {scanResult.product.surface} |{' '}
-                    {scanResult.product.sqm_per_box} m²/thùng | {scanResult.product.pieces_per_box} viên/thùng |{' '}
-                    {scanResult.product.weight_kg_per_box} kg/thùng
+                    {scanResult.product.product_category === 'sanitary_ware'
+                      ? `ĐVT: ${scanResult.product.unit_label || 'Bộ'} | ${scanResult.product.weight_kg_per_box} kg`
+                      : `${scanResult.product.sqm_per_box} m²/${scanResult.product.unit_label || 'thùng'} | ${scanResult.product.pieces_per_box} viên | ${scanResult.product.weight_kg_per_box} kg`}
                   </div>
                 </div>
 
@@ -540,7 +541,14 @@ export default function QrScannerModal({
                               Thực tế: <strong>{lot.qty_on_hand}</strong> | Đã giữ:{' '}
                               <span className="text-[#0E7490] font-semibold">{lot.qty_reserved}</span> | Khả dụng:{' '}
                               <strong className={available > 0 ? 'text-emerald-700' : 'text-red-700'}>
-                                {available} thùng ({(available * scanResult.product.sqm_per_box).toFixed(1)} m²)
+                                {available}{' '}
+                                {scanResult.product.unit_label ||
+                                  (scanResult.product.product_category === 'sanitary_ware'
+                                    ? 'bộ'
+                                    : 'thùng')}
+                                {scanResult.product.product_category !== 'sanitary_ware'
+                                  ? ` (${(available * scanResult.product.sqm_per_box).toFixed(1)} m²)`
+                                  : ''}
                               </strong>
                             </div>
                           </div>

@@ -501,12 +501,14 @@ export default function OrderPrintSheet({
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-1.5 font-mono tabular-nums">
                 <div className="flex justify-between">
                   <span className="font-sans text-slate-600">Tổng số lượng:</span>
-                  <strong className="text-slate-900">{totalBoxes} thùng</strong>
+                  <strong className="text-slate-900">{totalBoxes} đơn vị</strong>
                 </div>
-                <div className="flex justify-between">
-                  <span className="font-sans text-slate-600">Tổng diện tích quy đổi:</span>
-                  <strong className="text-slate-900">{totalSqm.toFixed(2)} m²</strong>
-                </div>
+                {totalSqm > 0 && (
+                  <div className="flex justify-between">
+                    <span className="font-sans text-slate-600">Tổng diện tích gạch:</span>
+                    <strong className="text-slate-900">{totalSqm.toFixed(2)} m²</strong>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span className="font-sans text-slate-600">Tổng trọng lượng ước tính:</span>
                   <strong className="text-slate-900">{displayWeightKg.toFixed(1)} kg</strong>

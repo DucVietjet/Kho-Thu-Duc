@@ -19,6 +19,7 @@ import {
   type BranchSnapshot,
   bulkImportTileLotsRpc,
   bulkUpsertCustomers,
+  cancelBranchOrderRpc,
   collectCustomerDebtRpc,
   createAdjustmentRequest,
   createExpenseRequest,
@@ -42,6 +43,7 @@ import {
   setupOrUpdateBranchRpc,
   type StaffProfilePatch,
   updateStaffProfile,
+  uploadBreakageImage,
   uploadPodImage,
   upsertMonthlySalesTargetsRpc,
   warehouseStocktakeAdjustRpc,
@@ -57,13 +59,12 @@ import DriverPodWorkspace, {
   type DriverPodConfirmPayload,
 } from '@/components/DriverPodWorkspace';
 import AccountantWorkspace, {
+  type RecordOperatingExpensePayload,
   type SaveStoreFormPayload,
   type SaveTaxFormPayload,
 } from '@/components/AccountantWorkspace';
 import StaffWorkspace, { type AddStaffPayload } from '@/components/StaffWorkspace';
-import ManagerReportWorkspace, {
-  type RecordOperatingExpensePayload,
-} from '@/components/ManagerReportWorkspace';
+import ManagerReportWorkspace from '@/components/ManagerReportWorkspace';
 import ExpenseRequestModal, {
   type CreateExpenseRequestPayload,
 } from '@/components/ExpenseRequestModal';
@@ -318,7 +319,7 @@ export default function BranchOperationsApp() {
     setAuthLoading(true);
     setAuthError(null);
     setSnapshotError(null);
-    void fetchSessionPayload().then(applySessionPayload);
+    return fetchSessionPayload().then(applySessionPayload);
   };
 
   useEffect(() => {
@@ -980,7 +981,55 @@ export default function BranchOperationsApp() {
       sourceType
     );
 
-    await refreshAfterMutation(`Đã nhập +${cleanQty} thùng vào lô ${lot.lot_code}.`);
+    await refreshAfterMutation(`Đã nhập +${cleanQty} đơn vị vào lô ${lot.lot_code}.`);
+  };
+
+  const handleImportNewLot = async (
+    productId: string,
+    lotCode: string,
+    shadeTone: string,
+    qtyBoxes: number,
+    sourceType: 'import_purchase' | 'import_transfer',
+    note: string
+  ) => {
+    const cleanQty = Math.trunc(qtyBoxes);
+    const cleanLotCode = lotCode.trim().toUpperCase();
+    const prod = products.find((p) => p.id === productId);
+    if (!prod || !cleanLotCode || cleanQty <= 0) {
+      throw new Error('Vui lòng chọn sản phẩm, mã lô mới và số lượng hợp lệ.');
+    }
+
+    const defaultNote =
+      sourceType === 'import_transfer'
+        ? `Nhập điều chuyển lô mới ${cleanLotCode} (${prod.sku})`
+        : `Nhập lô mới ${cleanLotCode} (${prod.sku}) từ Kho Tổng`;
+
+    await bulkImportTileLotsRpc(
+      currentUser.branch_id,
+      'add',
+      [
+        {
+          product_id: productId,
+          sku: prod.sku,
+          lot_code: cleanLotCode,
+          shade_tone: shadeTone || 'Tone S1 / Cal 01',
+          qty: cleanQty,
+        },
+      ],
+      currentUser.id,
+      note || defaultNote,
+      sourceType
+    );
+
+    await refreshAfterMutation(`Đã tạo lô ${cleanLotCode} (+${cleanQty}) cho mã ${prod.sku}.`);
+  };
+
+  const handleCancelOrder = async (orderId: string, reason?: string) => {
+    await cancelBranchOrderRpc(orderId, currentUser.id, reason);
+    const ord = orders.find((o) => o.id === orderId);
+    await refreshAfterMutation(
+      `Đã hủy đơn ${ord?.order_code || ''} và nhả tồn kho giữ chỗ.`
+    );
   };
 
   const handleStocktakeAdjust = async (
@@ -1063,6 +1112,10 @@ export default function BranchOperationsApp() {
 
   const handleDriverPod = async (orderId: string, payload: DriverPodConfirmPayload) => {
     const imageUrl = await uploadPodImage(orderId, payload.imageBlob, currentUser.branch_id);
+    const breakageImageUrl =
+      payload.hasBreakage && payload.breakageImageFile
+        ? await uploadBreakageImage(orderId, payload.breakageImageFile, currentUser.branch_id)
+        : null;
     await driverConfirmDeliveryRpc({
       orderId,
       driverId: currentUser.id,
@@ -1075,6 +1128,7 @@ export default function BranchOperationsApp() {
       codPaymentMethod: payload.codPaymentMethod,
       hasBreakage: payload.hasBreakage,
       breakageNote: payload.breakageNote || null,
+      breakageImageUrl,
       capturedAt: payload.capturedAt,
     });
     await refreshAfterMutation('Đã lưu ảnh POD & cập nhật trạng thái Đã giao hàng.');
@@ -1496,9 +1550,12 @@ export default function BranchOperationsApp() {
             products={products}
             lots={lots}
             orders={orders}
+            returns={returns}
             customers={customers}
             adjustmentRequests={adjustmentRequests}
+            monthlySalesTargets={monthlySalesTargets}
             onCreateOrder={handleCreateOrder}
+            onCancelOrder={handleCancelOrder}
             onCreateAdjustmentRequest={handleCreateAdjustmentRequest}
             onReviewAdjustmentRequest={
               perms.canApproveReturnsAndBreakage ? handleReviewAdjustmentRequest : undefined
@@ -1510,7 +1567,6 @@ export default function BranchOperationsApp() {
             }
             onOpenPrintSheet={(ord) => setPrintOrder(ord)}
             onOpenQrScanner={() => setQrScannerOpen(true)}
-            onOpenImportModal={() => openImportForMode('customers')}
             qrSelection={qrSalesSelection}
             onQrSelectionConsumed={clearQrSalesSelection}
           />
@@ -1538,6 +1594,7 @@ export default function BranchOperationsApp() {
             readOnlyInventory={!perms.canWarehouseExportImport}
             onConfirmExport={handleWarehouseExport}
             onImportStock={handleImportStock}
+            onImportNewLot={handleImportNewLot}
             onStocktakeAdjust={handleStocktakeAdjust}
             onSaveProduct={isManager ? handleSaveProduct : undefined}
             onDeleteProduct={isManager ? handleDeleteProduct : undefined}
@@ -1565,10 +1622,12 @@ export default function BranchOperationsApp() {
             staffList={staffList}
             customers={customers}
             orders={orders}
+            expenses={expenses}
             taxRecords={taxRecords}
             expenseRequests={expenseRequests}
             canManageStoresAndTax={perms.canManageStoresAndTax}
             onReviewExpenseRequest={handleReviewExpenseRequest}
+            onRecordExpense={handleRecordExpense}
             onSaveCustomer={handleSaveCustomer}
             onDeleteCustomer={handleDeleteCustomer}
             onOpenImportCustomers={() => openImportForMode('customers')}
@@ -1604,7 +1663,6 @@ export default function BranchOperationsApp() {
             adjustmentRequests={adjustmentRequests}
             monthlySalesTargets={monthlySalesTargets}
             onReviewAdjustmentRequest={handleReviewAdjustmentRequest}
-            onRecordExpense={handleRecordExpense}
             onSaveMonthlyTargets={handleSaveMonthlyTargets}
             onOpenDebtTab={() => openTab('debt')}
           />
@@ -1816,34 +1874,44 @@ export default function BranchOperationsApp() {
         )}
 
         {currentUser.role === 'accountant' && (
-          <div className="grid grid-cols-3">
+          <div className="grid grid-cols-4">
             <button
               type="button"
               onClick={() => openTab('accounting')}
-              className={`min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+              className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
                 activeTab === 'accounting' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
               }`}
             >
               <Calculator className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <span>Kế toán</span>
+              <span className="truncate max-w-full">Kế toán</span>
             </button>
             <button
               type="button"
               onClick={() => openTab('debt')}
-              className={`min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+              className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
                 activeTab === 'debt' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
               }`}
             >
               <Wallet className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <span>Công nợ</span>
+              <span className="truncate max-w-full">Công nợ</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openTab('warehouse')}
+              className={`min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+                activeTab === 'warehouse' ? 'text-[#0E7490] bg-[#ECFBFE]' : 'text-slate-500'
+              }`}
+            >
+              <Warehouse className="w-5 h-5 shrink-0" aria-hidden="true" />
+              <span className="truncate max-w-full">Tồn kho</span>
             </button>
             <button
               type="button"
               onClick={() => setExpenseRequestModalOpen(true)}
-              className="min-h-[56px] px-2 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-700 cursor-pointer"
+              className="min-h-[56px] px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-700 cursor-pointer"
             >
               <ReceiptText className="w-5 h-5 shrink-0 text-[#0E7490]" aria-hidden="true" />
-              <span>Đề nghị chi</span>
+              <span className="truncate max-w-full">Đề nghị chi</span>
             </button>
           </div>
         )}

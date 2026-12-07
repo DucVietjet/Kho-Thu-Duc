@@ -52,8 +52,8 @@ export function parseZaloMessageLocally(
       (p.name.toLowerCase().includes('marble') && lower.includes('marble'));
 
     if (skuMatch || sizeMatch || keywordMatch) {
-      // Tìm số thùng hoặc số m2 gần nhất
-      const boxMatch = text.match(/(\d+(?:[.,]\d+)?)\s*(?:thùng|thung|hộp)/i);
+      // Tìm số lượng (thùng/bộ/cái) hoặc số m2 gần nhất
+      const boxMatch = text.match(/(\d+(?:[.,]\d+)?)\s*(?:thùng|thung|hộp|bộ|bo|cái|cai|chiếc|chiec)/i);
       const sqmMatch = text.match(/(\d+(?:[.,]\d+)?)\s*(?:m2|m²|mét vuông|met vuong|mét)/i);
 
       let qtyBoxes = 10;
@@ -62,12 +62,12 @@ export function parseZaloMessageLocally(
 
       if (boxMatch) {
         qtyBoxes = Math.max(1, Math.ceil(parseFloat(boxMatch[1].replace(',', '.'))));
-      } else if (sqmMatch) {
+      } else if (sqmMatch && p.product_category !== 'sanitary_ware') {
         requestedSqm = parseFloat(sqmMatch[1].replace(',', '.'));
         qtyBoxes = Math.max(1, Math.ceil(requestedSqm / p.sqm_per_box));
-        confidenceNote = `Quy đổi từ ${requestedSqm} m² (${p.sqm_per_box} m²/thùng)`;
+        confidenceNote = `Quy đổi từ ${requestedSqm} m² (${p.sqm_per_box} m²/${p.unit_label || 'thùng'})`;
       } else {
-        confidenceNote = 'Chưa rõ số lượng trong tin nhắn, tạm tính 10 thùng';
+        confidenceNote = `Chưa rõ số lượng trong tin nhắn, tạm tính 10 ${p.unit_label || 'đơn vị'}`;
       }
 
       items.push({

@@ -7,7 +7,6 @@ import {
   AuditLog,
   Branch,
   BranchExpense,
-  BranchExpenseType,
   CashflowTransaction,
   Customer,
   EXPENSE_TYPE_LABELS,
@@ -32,15 +31,12 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
-  Banknote,
   BarChart3,
   Check,
   CheckCircle2,
   ClipboardCheck,
   FileSpreadsheet,
-  Landmark,
   Network,
-  PlusCircle,
   Shield,
   Target,
   TrendingUp,
@@ -48,14 +44,6 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-
-export interface RecordOperatingExpensePayload {
-  expenseType: BranchExpenseType;
-  amount: number;
-  description: string;
-  paymentMethod: PaymentMethod;
-  expenseDate: string;
-}
 
 interface ManagerReportWorkspaceProps {
   branch?: Branch | null;
@@ -74,9 +62,6 @@ interface ManagerReportWorkspaceProps {
     requestId: string,
     approved: boolean
   ) => Promise<void> | void;
-  onRecordExpense?: (
-    input: RecordOperatingExpensePayload
-  ) => Promise<void> | void;
   onSaveMonthlyTargets?: (input: {
     targetMonth: string;
     branchTarget: number;
@@ -85,36 +70,11 @@ interface ManagerReportWorkspaceProps {
   onOpenDebtTab?: () => void;
 }
 
-const OPERATING_EXPENSE_TYPES: Exclude<BranchExpenseType, 'breakage'>[] = [
-  'delivery_fuel',
-  'loading_labor',
-  'utilities',
-  'commission',
-  'other',
-];
-
-const PAYMENT_METHOD_OPTIONS: {
-  value: PaymentMethod;
-  label: string;
-  icon: typeof Banknote;
-}[] = [
-  { value: 'cash', label: 'Tiền mặt', icon: Banknote },
-  { value: 'bank_transfer', label: 'Chuyển khoản', icon: Landmark },
-];
-
 const DEBT_ELIGIBLE_STATUSES = new Set<Order['status']>([
   'dispatched',
   'in_transit',
   'delivered',
 ]);
-
-function getLocalTodayIso(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
 
 function extractYearMonth(
   dateStr: string
@@ -152,12 +112,10 @@ export default function ManagerReportWorkspace({
   adjustmentRequests = [],
   monthlySalesTargets = [],
   onReviewAdjustmentRequest,
-  onRecordExpense,
   onSaveMonthlyTargets,
   onOpenDebtTab,
 }: ManagerReportWorkspaceProps) {
   const [nowMs] = useState(() => Date.now());
-  const [initialTodayIso] = useState(() => getLocalTodayIso());
   const [selectedYear, setSelectedYear] = useState<string>(() =>
     String(new Date().getFullYear())
   );
@@ -181,18 +139,6 @@ export default function ManagerReportWorkspace({
   // Trạng thái duyệt phiếu Bể vỡ / Hoàn hàng 80%
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [reviewError, setReviewError] = useState<string | null>(null);
-
-  // Form ghi nhận chi phí vận hành ngoài đơn
-  const [expenseType, setExpenseType] = useState<
-    Exclude<BranchExpenseType, 'breakage'>
-  >('delivery_fuel');
-  const [expenseAmountInput, setExpenseAmountInput] = useState<string>('');
-  const [expenseMethod, setExpenseMethod] = useState<PaymentMethod>('cash');
-  const [expenseDate, setExpenseDate] = useState<string>(initialTodayIso);
-  const [expenseDescription, setExpenseDescription] = useState<string>('');
-  const [savingExpense, setSavingExpense] = useState(false);
-  const [expenseError, setExpenseError] = useState<string | null>(null);
-  const [expenseSuccess, setExpenseSuccess] = useState<string | null>(null);
 
   const salesStaff = useMemo(
     () => staffList.filter((s) => s.role === 'sales'),
@@ -303,16 +249,22 @@ export default function ManagerReportWorkspace({
       .reduce((s, c) => s + c.amount, 0);
     const netCashflow = cashIn - cashOut;
 
-    // 4. Lợi nhuận ròng chi nhánh (P&L) - chỉ dùng cost_price trong ManagerReportWorkspace
-    const cogs = filteredOrders
+    // 4. Lợi nhuận ròng chi nhánh (P&L) - loại bỏ hàng xuất bù bể vỡ và trừ giá vốn hàng khách hoàn trả
+    const grossCogs = filteredOrders
       .filter((o) => o.status === 'delivered')
       .reduce((sum, o) => {
         const orderCost = o.items.reduce((isum, item) => {
+          if (item.item_type === 'breakage_replacement') return isum;
           const p = productsById.get(item.product_id);
           return isum + (p?.cost_price || 0) * item.qty_boxes;
         }, 0);
         return sum + orderCost;
       }, 0);
+    const returnedCogs = filteredReturns.reduce((sum, r) => {
+      const p = productsById.get(r.product_id);
+      return sum + (p?.cost_price || 0) * r.qty_boxes;
+    }, 0);
+    const cogs = Math.max(0, grossCogs - returnedCogs);
 
     const returnProfit20 = filteredReturns.reduce(
       (s, r) => s + r.profit_fee_20,
@@ -621,45 +573,6 @@ export default function ManagerReportWorkspace({
       );
     } finally {
       setReviewingId(null);
-    }
-  };
-
-  const handleSubmitExpense = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!onRecordExpense) return;
-    setExpenseError(null);
-    setExpenseSuccess(null);
-
-    const amount = Number(expenseAmountInput);
-    const roundedAmount = Math.round(amount);
-    if (!Number.isFinite(amount) || roundedAmount < 1) {
-      setExpenseError('Số tiền chi phí phải lớn hơn 0.');
-      return;
-    }
-
-    if (!expenseDescription.trim()) {
-      setExpenseError('Vui lòng nhập nội dung chi phí vận hành.');
-      return;
-    }
-
-    setSavingExpense(true);
-    try {
-      await onRecordExpense({
-        expenseType,
-        amount: roundedAmount,
-        description: expenseDescription.trim(),
-        paymentMethod: expenseMethod,
-        expenseDate: expenseDate || initialTodayIso,
-      });
-      setExpenseAmountInput('');
-      setExpenseDescription('');
-      setExpenseSuccess('Đã ghi nhận chi phí vận hành vào sổ chi nhánh.');
-    } catch (err) {
-      setExpenseError(
-        err instanceof Error ? err.message : 'Không thể lưu chi phí vận hành.'
-      );
-    } finally {
-      setSavingExpense(false);
     }
   };
 
@@ -1202,13 +1115,11 @@ export default function ManagerReportWorkspace({
         </section>
       </div>
 
-      {/* Hàng chờ duyệt Bể vỡ & Hoàn hàng 80% + Form Ghi nhận Chi phí vận hành */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Khối 1: Hàng chờ duyệt Bể vỡ & Hoàn hàng 80% */}
-        <section
-          aria-labelledby="manager-adjustment-queue-heading"
-          className="lg:col-span-7 bg-white rounded-xl border border-slate-200 p-5 space-y-4"
-        >
+      {/* Hàng chờ duyệt Bể vỡ & Hoàn hàng 80% */}
+      <section
+        aria-labelledby="manager-adjustment-queue-heading"
+        className="bg-white rounded-xl border border-slate-200 p-5 space-y-4"
+      >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <ClipboardCheck
@@ -1364,186 +1275,6 @@ export default function ManagerReportWorkspace({
             </div>
           )}
         </section>
-
-        {/* Khối 2: Form Ghi nhận Chi phí vận hành ngoài đơn */}
-        <section
-          aria-labelledby="record-expense-heading"
-          className="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 space-y-4"
-        >
-          <div className="flex items-center gap-2">
-            <PlusCircle
-              className="w-5 h-5 text-slate-700 shrink-0"
-              aria-hidden="true"
-            />
-            <div>
-              <h3 id="record-expense-heading" className="font-bold text-sm text-slate-900">
-                Ghi nhận Chi phí vận hành
-              </h3>
-              <p className="text-xs text-slate-500">
-                Nhập dầu xe, công bốc xếp, điện nước kho, hoa hồng ngoài đơn
-              </p>
-            </div>
-          </div>
-
-          {expenseError && (
-            <div
-              role="alert"
-              className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800"
-            >
-              <AlertCircle
-                className="w-4 h-4 shrink-0 mt-0.5 text-red-600"
-                aria-hidden="true"
-              />
-              <span>{expenseError}</span>
-            </div>
-          )}
-
-          {expenseSuccess && (
-            <div
-              role="status"
-              className="flex items-start gap-2 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-800"
-            >
-              <CheckCircle2
-                className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600"
-                aria-hidden="true"
-              />
-              <span>{expenseSuccess}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleSubmitExpense} className="space-y-3">
-            <div>
-              <label
-                htmlFor="expense-type-select"
-                className="block text-xs font-medium text-slate-700"
-              >
-                Loại chi phí
-              </label>
-              <select
-                id="expense-type-select"
-                value={expenseType}
-                disabled={savingExpense}
-                onChange={(e) =>
-                  setExpenseType(
-                    e.target.value as Exclude<BranchExpenseType, 'breakage'>
-                  )
-                }
-                className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm bg-white cursor-pointer"
-              >
-                {OPERATING_EXPENSE_TYPES.map((t) => (
-                  <option key={t} value={t}>
-                    {EXPENSE_TYPE_LABELS[t]}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label
-                  htmlFor="expense-amount-input"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  Số tiền (VNĐ)
-                </label>
-                <input
-                  id="expense-amount-input"
-                  type="number"
-                  min={1000}
-                  step={1000}
-                  required
-                  disabled={savingExpense}
-                  value={expenseAmountInput}
-                  onChange={(e) => {
-                    setExpenseAmountInput(e.target.value);
-                    if (expenseSuccess) setExpenseSuccess(null);
-                  }}
-                  placeholder="500000"
-                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="expense-date-input"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  Ngày chi
-                </label>
-                <input
-                  id="expense-date-input"
-                  type="date"
-                  required
-                  disabled={savingExpense}
-                  value={expenseDate}
-                  onChange={(e) => setExpenseDate(e.target.value)}
-                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
-                />
-              </div>
-            </div>
-
-            <div>
-              <span className="block text-xs font-medium text-slate-700">
-                Nguồn tiền chi
-              </span>
-              <div className="grid grid-cols-2 gap-2 mt-1">
-                {PAYMENT_METHOD_OPTIONS.map((opt) => {
-                  const Icon = opt.icon;
-                  const active = expenseMethod === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      aria-pressed={active}
-                      disabled={savingExpense}
-                      onClick={() => setExpenseMethod(opt.value)}
-                      className={`min-h-[44px] px-2 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
-                        active
-                          ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950 font-semibold'
-                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span className="truncate">{opt.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div>
-              <label
-                htmlFor="expense-description-input"
-                className="block text-xs font-medium text-slate-700"
-              >
-                Nội dung chi phí *
-              </label>
-              <input
-                id="expense-description-input"
-                type="text"
-                required
-                disabled={savingExpense}
-                value={expenseDescription}
-                onChange={(e) => {
-                  setExpenseDescription(e.target.value);
-                  if (expenseSuccess) setExpenseSuccess(null);
-                }}
-                placeholder="VD: Đổ dầu xe tải 51C-123.45 giao hàng Thủ Đức"
-                className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={savingExpense || !onRecordExpense}
-              className="w-full min-h-[44px] rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] disabled:bg-slate-200 disabled:text-slate-500 text-slate-950 text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
-            >
-              <PlusCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{savingExpense ? 'Đang lưu chi phí...' : 'Ghi nhận chi phí'}</span>
-            </button>
-          </form>
-        </section>
-      </div>
 
       {/* Tóm tắt Công nợ toàn chi nhánh & từng NVKD */}
       <section

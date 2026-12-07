@@ -2,11 +2,14 @@
 
 import { useMemo, useState } from 'react';
 import {
+  BranchExpense,
+  BranchExpenseType,
   Customer,
   EXPENSE_REQUEST_STATUS_LABELS,
   EXPENSE_TYPE_LABELS,
   ExpenseRequest,
   Order,
+  PaymentMethod,
   TAX_STATUS_LABELS,
   TAX_TYPE_LABELS,
   TaxRecord,
@@ -27,6 +30,7 @@ import {
   Landmark,
   Pencil,
   Plus,
+  PlusCircle,
   Receipt,
   Search,
   Trash2,
@@ -34,6 +38,31 @@ import {
 } from 'lucide-react';
 
 type AccountantSubTab = 'expense_approvals' | 'stores' | 'taxes';
+
+export interface RecordOperatingExpensePayload {
+  expenseType: BranchExpenseType;
+  amount: number;
+  description: string;
+  paymentMethod: PaymentMethod;
+  expenseDate: string;
+}
+
+const OPERATING_EXPENSE_TYPES: Exclude<BranchExpenseType, 'breakage'>[] = [
+  'delivery_fuel',
+  'loading_labor',
+  'utilities',
+  'commission',
+  'other',
+];
+
+const EXPENSE_PAYMENT_OPTIONS: {
+  value: Exclude<PaymentMethod, 'card'>;
+  label: string;
+  icon: typeof Banknote;
+}[] = [
+  { value: 'cash', label: 'Tiền mặt', icon: Banknote },
+  { value: 'bank_transfer', label: 'Chuyển khoản', icon: Landmark },
+];
 
 export interface SaveStoreFormPayload {
   customerId?: string;
@@ -63,6 +92,7 @@ interface AccountantWorkspaceProps {
   staffList: UserProfile[];
   customers: Customer[];
   orders: Order[];
+  expenses?: BranchExpense[];
   taxRecords: TaxRecord[];
   expenseRequests: ExpenseRequest[];
   canManageStoresAndTax: boolean;
@@ -71,6 +101,7 @@ interface AccountantWorkspaceProps {
     approved: boolean,
     reviewNote?: string
   ) => Promise<void> | void;
+  onRecordExpense?: (input: RecordOperatingExpensePayload) => Promise<void> | void;
   onSaveCustomer: (input: SaveStoreFormPayload) => Promise<void> | void;
   onDeleteCustomer: (customerId: string) => Promise<'deleted' | 'archived' | void>;
   onOpenImportCustomers?: () => void;
@@ -91,14 +122,24 @@ function getCurrentMonthKey(): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 }
 
+function toLocalMonthKey(dateStr: string): string {
+  const dateOnly = /^(\d{4})-(\d{2})(?:-\d{2})?$/.exec(dateStr.trim());
+  if (dateOnly) return `${dateOnly[1]}-${dateOnly[2]}`;
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
 export default function AccountantWorkspace({
   staffList,
   customers,
   orders,
+  expenses = [],
   taxRecords,
   expenseRequests,
   canManageStoresAndTax,
   onReviewExpenseRequest,
+  onRecordExpense,
   onSaveCustomer,
   onDeleteCustomer,
   onOpenImportCustomers,
@@ -111,6 +152,17 @@ export default function AccountantWorkspace({
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [reviewingReqId, setReviewingReqId] = useState<string | null>(null);
   const [reqActionError, setReqActionError] = useState<string | null>(null);
+
+  // Form Ghi nhận Chi phí vận hành trực tiếp (chuyển từ Báo cáo sang Kế toán)
+  const [expenseType, setExpenseType] =
+    useState<Exclude<BranchExpenseType, 'breakage'>>('delivery_fuel');
+  const [expenseAmountInput, setExpenseAmountInput] = useState('');
+  const [expenseDate, setExpenseDate] = useState(() => getLocalTodayIso());
+  const [expenseMethod, setExpenseMethod] = useState<'cash' | 'bank_transfer'>('cash');
+  const [expenseDescription, setExpenseDescription] = useState('');
+  const [savingExpense, setSavingExpense] = useState(false);
+  const [expenseError, setExpenseError] = useState<string | null>(null);
+  const [expenseSuccess, setExpenseSuccess] = useState<string | null>(null);
 
   // Quản lý danh sách Cửa hàng
   const [storeSearch, setStoreSearch] = useState('');
@@ -187,7 +239,7 @@ export default function AccountantWorkspace({
     let consumerRev = 0;
     for (const o of orders) {
       if (o.status !== 'delivered') continue;
-      if (!o.created_at.startsWith(taxPeriodPreview)) continue;
+      if (toLocalMonthKey(o.created_at) !== taxPeriodPreview) continue;
       if (o.invoice_type === 'consumer') {
         consumerRev += o.total_amount;
       } else {
@@ -200,6 +252,43 @@ export default function AccountantWorkspace({
       totalRev: storeRev + consumerRev,
     };
   }, [orders, taxPeriodPreview]);
+
+  const handleSubmitExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onRecordExpense || !canManageStoresAndTax) return;
+    setExpenseError(null);
+    setExpenseSuccess(null);
+
+    const amount = Math.round(Number(expenseAmountInput) || 0);
+    if (amount <= 0) {
+      setExpenseError('Số tiền chi phí phải lớn hơn 0.');
+      return;
+    }
+    if (!expenseDescription.trim()) {
+      setExpenseError('Vui lòng nhập nội dung chi phí vận hành.');
+      return;
+    }
+
+    setSavingExpense(true);
+    try {
+      await onRecordExpense({
+        expenseType,
+        amount,
+        description: expenseDescription.trim(),
+        paymentMethod: expenseMethod,
+        expenseDate: expenseDate || getLocalTodayIso(),
+      });
+      setExpenseAmountInput('');
+      setExpenseDescription('');
+      setExpenseSuccess('Đã ghi nhận chi phí vận hành vào sổ chi nhánh.');
+    } catch (err) {
+      setExpenseError(
+        err instanceof Error ? err.message : 'Không thể lưu chi phí vận hành.'
+      );
+    } finally {
+      setSavingExpense(false);
+    }
+  };
 
   const taxSummary = useMemo(() => {
     let unpaidTotal = 0;
@@ -466,7 +555,7 @@ export default function AccountantWorkspace({
             }`}
           >
             <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Duyệt chi ({pendingExpenseRequests.length})</span>
+            <span>Duyệt chi & Chi phí ({pendingExpenseRequests.length})</span>
           </button>
 
           <button
@@ -501,169 +590,380 @@ export default function AccountantWorkspace({
         </div>
       </div>
 
-      {/* SUB-TAB 1: DUYỆT CHI NHÂN SỰ */}
+      {/* SUB-TAB 1: DUYỆT CHI NHÂN SỰ & GHI NHẬN CHI PHÍ VẬN HÀNH */}
       {subTab === 'expense_approvals' && (
         <div className="space-y-6">
-          <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h3 className="font-bold text-sm text-slate-900">
-                  Yêu cầu chi từ Nhân sự chờ duyệt ({pendingExpenseRequests.length})
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Khi Kế toán bấm Duyệt chi, hệ thống tự động hạch toán vào Chi phí vận hành & Sổ Dòng tiền
-                </p>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <section className="lg:col-span-7 bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900">
+                    Yêu cầu chi từ Nhân sự chờ duyệt ({pendingExpenseRequests.length})
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Khi Kế toán bấm Duyệt chi, hệ thống tự động hạch toán vào Chi phí vận hành & Sổ Dòng tiền
+                  </p>
+                </div>
               </div>
-            </div>
 
-            {reqActionError && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800"
-              >
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
-                <span>{reqActionError}</span>
-              </div>
-            )}
+              {reqActionError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+                  <span>{reqActionError}</span>
+                </div>
+              )}
 
-            {pendingExpenseRequests.length === 0 ? (
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-8 text-center text-xs text-slate-500">
-                Hiện không có đề nghị chi nào đang chờ Kế toán phê duyệt.
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {pendingExpenseRequests.map((req) => {
-                  const isBusy = reviewingReqId === req.id;
-                  return (
-                    <article
-                      key={req.id}
-                      className="rounded-xl border border-[#99E2F3] bg-[#ECFBFE]/40 p-4 space-y-3"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="px-2.5 py-0.5 rounded border border-[#99E2F3] bg-white text-xs font-semibold text-[#0C4A6E]">
-                              {EXPENSE_TYPE_LABELS[req.expense_type]}
-                            </span>
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 bg-white text-xs text-slate-700">
-                              {req.payment_method === 'cash' ? (
-                                <Banknote className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
-                              ) : (
-                                <Landmark className="w-3.5 h-3.5 text-[#0E7490]" aria-hidden="true" />
-                              )}
-                              {req.payment_method === 'cash' ? 'Tiền mặt' : 'Chuyển khoản'}
-                            </span>
-                            <span className="text-xs font-mono tabular-nums text-slate-500">
-                              Ngày: {req.expense_date}
-                            </span>
+              {pendingExpenseRequests.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-8 text-center text-xs text-slate-500">
+                  Hiện không có đề nghị chi nào đang chờ Kế toán phê duyệt.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {pendingExpenseRequests.map((req) => {
+                    const isBusy = reviewingReqId === req.id;
+                    return (
+                      <article
+                        key={req.id}
+                        className="rounded-xl border border-[#99E2F3] bg-[#ECFBFE]/40 p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="px-2.5 py-0.5 rounded border border-[#99E2F3] bg-white text-xs font-semibold text-[#0C4A6E]">
+                                {EXPENSE_TYPE_LABELS[req.expense_type]}
+                              </span>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 bg-white text-xs text-slate-700">
+                                {req.payment_method === 'cash' ? (
+                                  <Banknote className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
+                                ) : (
+                                  <Landmark className="w-3.5 h-3.5 text-[#0E7490]" aria-hidden="true" />
+                                )}
+                                {req.payment_method === 'cash' ? 'Tiền mặt' : 'Chuyển khoản'}
+                              </span>
+                              <span className="text-xs font-mono tabular-nums text-slate-500">
+                                Ngày: {req.expense_date}
+                              </span>
+                            </div>
+                            <div className="text-sm font-semibold text-slate-900">
+                              {req.description}
+                            </div>
+                            <div className="text-xs text-slate-600">
+                              Người đề nghị: <strong>{req.requested_by_name || 'Nhân sự chi nhánh'}</strong>
+                            </div>
                           </div>
-                          <div className="text-sm font-semibold text-slate-900">
-                            {req.description}
-                          </div>
-                          <div className="text-xs text-slate-600">
-                            Người đề nghị: <strong>{req.requested_by_name || 'Nhân sự chi nhánh'}</strong>
+
+                          <div className="text-right font-mono tabular-nums">
+                            <div className="text-xs text-slate-500">Số tiền đề nghị</div>
+                            <div className="text-lg font-bold text-slate-900">
+                              {formatVND(req.amount)}
+                            </div>
                           </div>
                         </div>
 
-                        <div className="text-right font-mono tabular-nums">
-                          <div className="text-xs text-slate-500">Số tiền đề nghị</div>
-                          <div className="text-lg font-bold text-slate-900">
-                            {formatVND(req.amount)}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-200">
-                        <input
-                          type="text"
-                          value={reviewNotes[req.id] ?? ''}
-                          onChange={(e) =>
-                            setReviewNotes((prev) => ({
-                              ...prev,
-                              [req.id]: e.target.value,
-                            }))
-                          }
-                          disabled={isBusy || !canManageStoresAndTax}
-                          placeholder="Ghi chú duyệt / lý do từ chối (tùy chọn)..."
-                          className="flex-1 min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
-                        />
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
+                        <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-200">
+                          <input
+                            type="text"
+                            value={reviewNotes[req.id] ?? ''}
+                            onChange={(e) =>
+                              setReviewNotes((prev) => ({
+                                ...prev,
+                                [req.id]: e.target.value,
+                              }))
+                            }
                             disabled={isBusy || !canManageStoresAndTax}
-                            onClick={() => handleReviewRequest(req.id, false)}
-                            className="min-h-[44px] px-4 rounded-lg border border-red-300 bg-white hover:bg-red-50 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          >
-                            <X className="w-4 h-4 shrink-0" aria-hidden="true" />
-                            <span>Từ chối</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy || !canManageStoresAndTax}
-                            onClick={() => handleReviewRequest(req.id, true)}
-                            className="min-h-[44px] px-4 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                          >
-                            <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
-                            <span>{isBusy ? 'Đang duyệt...' : 'Duyệt chi & Ghi sổ'}</span>
-                          </button>
+                            placeholder="Ghi chú duyệt / lý do từ chối (tùy chọn)..."
+                            className="flex-1 min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                          />
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              disabled={isBusy || !canManageStoresAndTax}
+                              onClick={() => handleReviewRequest(req.id, false)}
+                              className="min-h-[44px] px-4 rounded-lg border border-red-300 bg-white hover:bg-red-50 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              <X className="w-4 h-4 shrink-0" aria-hidden="true" />
+                              <span>Từ chối</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy || !canManageStoresAndTax}
+                              onClick={() => handleReviewRequest(req.id, true)}
+                              className="min-h-[44px] px-4 rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
+                              <span>{isBusy ? 'Đang duyệt...' : 'Duyệt chi & Ghi sổ'}</span>
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
 
-          {/* Lịch sử đã duyệt / từ chối */}
-          <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-            <div className="p-4 border-b border-slate-200 font-bold text-sm text-slate-900">
-              Lịch sử Yêu cầu chi đã xử lý ({processedExpenseRequests.length})
-            </div>
-            {processedExpenseRequests.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500">
-                Chưa có đề nghị chi nào được xử lý.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
-                {processedExpenseRequests.map((req) => (
-                  <div
-                    key={req.id}
-                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+            {/* Form Ghi nhận Chi phí vận hành trực tiếp */}
+            <section
+              aria-labelledby="accountant-record-expense-heading"
+              className="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 space-y-4"
+            >
+              <div className="flex items-center gap-2">
+                <PlusCircle className="w-5 h-5 text-slate-700 shrink-0" aria-hidden="true" />
+                <div>
+                  <h3
+                    id="accountant-record-expense-heading"
+                    className="font-bold text-sm text-slate-900"
                   >
-                    <div className="space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`px-2 py-0.5 rounded border font-semibold ${
-                            req.status === 'approved'
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                              : 'bg-red-50 border-red-200 text-red-700'
+                    Ghi nhận Chi phí vận hành
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Nhập dầu xe, công bốc xếp, điện nước kho, hoa hồng ngoài đơn
+                  </p>
+                </div>
+              </div>
+
+              {expenseError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+                  <span>{expenseError}</span>
+                </div>
+              )}
+
+              {expenseSuccess && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-800"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" aria-hidden="true" />
+                  <span>{expenseSuccess}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleSubmitExpense} className="space-y-3">
+                <div>
+                  <label
+                    htmlFor="acc-expense-type-select"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    Loại chi phí
+                  </label>
+                  <select
+                    id="acc-expense-type-select"
+                    value={expenseType}
+                    disabled={savingExpense}
+                    onChange={(e) =>
+                      setExpenseType(e.target.value as Exclude<BranchExpenseType, 'breakage'>)
+                    }
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm bg-white cursor-pointer"
+                  >
+                    {OPERATING_EXPENSE_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {EXPENSE_TYPE_LABELS[t]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="acc-expense-amount-input"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Số tiền (VNĐ)
+                    </label>
+                    <input
+                      id="acc-expense-amount-input"
+                      type="number"
+                      min={1000}
+                      step={1000}
+                      required
+                      disabled={savingExpense}
+                      value={expenseAmountInput}
+                      onChange={(e) => {
+                        setExpenseAmountInput(e.target.value);
+                        if (expenseSuccess) setExpenseSuccess(null);
+                      }}
+                      placeholder="500000"
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="acc-expense-date-input"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Ngày chi
+                    </label>
+                    <input
+                      id="acc-expense-date-input"
+                      type="date"
+                      required
+                      disabled={savingExpense}
+                      value={expenseDate}
+                      onChange={(e) => setExpenseDate(e.target.value)}
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <span className="block text-xs font-medium text-slate-700">
+                    Nguồn tiền chi
+                  </span>
+                  <div className="grid grid-cols-2 gap-2 mt-1">
+                    {EXPENSE_PAYMENT_OPTIONS.map((opt) => {
+                      const Icon = opt.icon;
+                      const active = expenseMethod === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={active}
+                          disabled={savingExpense}
+                          onClick={() => setExpenseMethod(opt.value)}
+                          className={`min-h-[44px] px-2 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
+                            active
+                              ? 'bg-[#31C3E3] border-[#31C3E3] text-slate-950 font-semibold'
+                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
                           }`}
                         >
-                          {EXPENSE_REQUEST_STATUS_LABELS[req.status]}
-                        </span>
-                        <span className="font-semibold text-slate-900">
-                          {EXPENSE_TYPE_LABELS[req.expense_type]}
-                        </span>
-                        <span className="text-slate-500 font-mono tabular-nums">
-                          {req.expense_date}
-                        </span>
-                      </div>
-                      <div className="text-slate-700">{req.description}</div>
-                      <div className="text-slate-500">
-                        Đề nghị: {req.requested_by_name || 'NV'} | Kế toán:{' '}
-                        {req.reviewed_by_name || 'Kế toán'}
-                        {req.review_note ? ` — "${req.review_note}"` : ''}
-                      </div>
-                    </div>
-                    <div className="font-mono tabular-nums font-bold text-sm text-slate-900 shrink-0">
-                      {formatVND(req.amount)}
-                    </div>
+                          <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span className="truncate">{opt.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
-                ))}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="acc-expense-description-input"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    Nội dung chi phí *
+                  </label>
+                  <input
+                    id="acc-expense-description-input"
+                    type="text"
+                    required
+                    disabled={savingExpense}
+                    value={expenseDescription}
+                    onChange={(e) => {
+                      setExpenseDescription(e.target.value);
+                      if (expenseSuccess) setExpenseSuccess(null);
+                    }}
+                    placeholder="VD: Đổ dầu xe tải 51C-123.45 giao hàng Thủ Đức"
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingExpense || !onRecordExpense || !canManageStoresAndTax}
+                  className="w-full min-h-[44px] rounded-lg bg-[#31C3E3] hover:bg-[#22B3D3] disabled:bg-slate-200 disabled:text-slate-500 text-slate-950 text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <PlusCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>{savingExpense ? 'Đang lưu chi phí...' : 'Ghi nhận chi phí'}</span>
+                </button>
+              </form>
+            </section>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Lịch sử Yêu cầu chi đã duyệt / từ chối */}
+            <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+              <div className="p-4 border-b border-slate-200 font-bold text-sm text-slate-900">
+                Lịch sử Yêu cầu chi đã xử lý ({processedExpenseRequests.length})
               </div>
-            )}
-          </section>
+              {processedExpenseRequests.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">
+                  Chưa có đề nghị chi nào được xử lý.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+                  {processedExpenseRequests.map((req) => (
+                    <div
+                      key={req.id}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded border font-semibold ${
+                              req.status === 'approved'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-red-50 border-red-200 text-red-700'
+                            }`}
+                          >
+                            {EXPENSE_REQUEST_STATUS_LABELS[req.status]}
+                          </span>
+                          <span className="font-semibold text-slate-900">
+                            {EXPENSE_TYPE_LABELS[req.expense_type]}
+                          </span>
+                          <span className="text-slate-500 font-mono tabular-nums">
+                            {req.expense_date}
+                          </span>
+                        </div>
+                        <div className="text-slate-700">{req.description}</div>
+                        <div className="text-slate-500">
+                          Đề nghị: {req.requested_by_name || 'NV'} | Kế toán:{' '}
+                          {req.reviewed_by_name || 'Kế toán'}
+                          {req.review_note ? ` — "${req.review_note}"` : ''}
+                        </div>
+                      </div>
+                      <div className="font-mono tabular-nums font-bold text-sm text-slate-900 shrink-0">
+                        {formatVND(req.amount)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Sổ Chi phí vận hành đã ghi nhận */}
+            <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+              <div className="p-4 border-b border-slate-200 font-bold text-sm text-slate-900">
+                Sổ Chi phí vận hành Chi nhánh ({expenses.length})
+              </div>
+              {expenses.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">
+                  Chưa có khoản chi phí vận hành nào được ghi nhận.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+                  {expenses.slice(0, 40).map((ex) => (
+                    <div
+                      key={ex.id}
+                      className="p-4 flex items-start justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 font-semibold text-slate-800">
+                            {EXPENSE_TYPE_LABELS[ex.expense_type]}
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-500">
+                            {ex.expense_date}
+                          </span>
+                        </div>
+                        <div className="text-slate-700">{ex.description}</div>
+                      </div>
+                      <div className="font-mono tabular-nums font-bold text-red-700 shrink-0">
+                        -{formatVND(ex.amount)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
         </div>
       )}
 
@@ -708,7 +1008,7 @@ export default function AccountantWorkspace({
                     className="min-h-[44px] px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <FileSpreadsheet className="w-4 h-4 shrink-0 text-[#0E7490]" aria-hidden="true" />
-                    <span>Nhập Excel Cửa hàng</span>
+                    <span>Nhập Cửa hàng Excel/PDF</span>
                   </button>
                 )}
                 <button

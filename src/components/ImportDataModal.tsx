@@ -92,7 +92,7 @@ function formatVnd(amount: number): string {
 function getAllowedModes(role: UserRole): ImportMode[] {
   if (role === 'branch_manager') return ['products', 'customers'];
   if (role === 'warehouse') return ['products'];
-  if (role === 'sales' || role === 'accountant') return ['customers'];
+  if (role === 'accountant') return ['customers'];
   return [];
 }
 
@@ -528,7 +528,7 @@ export default function ImportDataModal({
           ...(row.address !== undefined ? { address: row.address } : {}),
           ...(row.tax_code !== undefined ? { tax_code: row.tax_code } : {}),
           ...(row.contact_name !== undefined ? { contact_name: row.contact_name } : {}),
-          customer_type: 'contractor',
+          customer_type: row.customer_type || 'contractor',
           ...(isSales ? { assigned_sales_id: currentUserId } : {}),
           ...(row.external_ref_id !== undefined ? { external_ref_id: row.external_ref_id } : {}),
         }));
@@ -814,9 +814,9 @@ export default function ImportDataModal({
                               <th className="px-3 py-2.5">Dòng</th>
                               <th className="px-3 py-2.5">Trạng thái</th>
                               <th className="px-3 py-2.5">Mã SKU</th>
-                              <th className="px-3 py-2.5">Tên gạch</th>
+                              <th className="px-3 py-2.5">Tên sản phẩm</th>
                               <th className="px-3 py-2.5">Mã lô & Tone</th>
-                              <th className="px-3 py-2.5 text-right">SL (thùng)</th>
+                              <th className="px-3 py-2.5 text-right">SL (đơn vị)</th>
                               {isManager && (
                                 <>
                                   <th className="px-3 py-2.5 text-right">Giá lẻ</th>
