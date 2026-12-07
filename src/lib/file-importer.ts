@@ -455,7 +455,7 @@ export async function parsePdfTableRows(buffer: ArrayBuffer): Promise<RawRow[]> 
     throw new Error(PDF_NO_TEXT_ERROR);
   }
 
-  const pdfjs = await import('pdfjs-dist');
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   if (typeof window !== 'undefined' && pdfjs.GlobalWorkerOptions) {
     const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
     pdfjs.GlobalWorkerOptions.workerSrc = `${basePath}/pdf.worker.min.mjs`;
