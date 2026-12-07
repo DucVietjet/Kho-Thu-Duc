@@ -95,82 +95,97 @@ CREATE INDEX IF NOT EXISTS idx_staff_invitations_branch
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER AS $$
 DECLARE
+  v_email TEXT;
   v_invite RECORD;
 BEGIN
+  v_email := LOWER(TRIM(COALESCE(NEW.email, NEW.raw_user_meta_data->>'email', '')));
+  IF v_email = '' THEN
+    RETURN NEW;
+  END IF;
+
   SELECT * INTO v_invite
   FROM public.staff_invitations
-  WHERE LOWER(TRIM(email)) = LOWER(TRIM(NEW.email))
+  WHERE LOWER(TRIM(email)) = v_email
   LIMIT 1
   FOR UPDATE;
 
   IF FOUND THEN
-    INSERT INTO public.user_profiles (
-      id,
-      branch_id,
-      full_name,
-      email,
-      avatar_url,
-      phone,
-      role,
-      monthly_sales_target,
-      vehicle_plate,
-      vehicle_capacity_kg,
-      is_active
-    )
-    VALUES (
-      NEW.id,
-      v_invite.branch_id,
-      COALESCE(
-        NULLIF(TRIM(v_invite.full_name), ''),
-        NEW.raw_user_meta_data->>'full_name',
-        NEW.raw_user_meta_data->>'name',
-        split_part(NEW.email, '@', 1)
-      ),
-      LOWER(TRIM(NEW.email)),
-      NEW.raw_user_meta_data->>'avatar_url',
-      v_invite.phone,
-      v_invite.role,
-      COALESCE(v_invite.monthly_sales_target, 0),
-      v_invite.vehicle_plate,
-      COALESCE(v_invite.vehicle_capacity_kg, 1500),
-      true
-    )
-    ON CONFLICT (id) DO UPDATE SET
-      branch_id = COALESCE(public.user_profiles.branch_id, EXCLUDED.branch_id),
-      full_name = COALESCE(NULLIF(TRIM(EXCLUDED.full_name), ''), public.user_profiles.full_name),
-      phone = COALESCE(EXCLUDED.phone, public.user_profiles.phone),
-      role = CASE
-        WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.role
-        ELSE public.user_profiles.role
-      END,
-      monthly_sales_target = CASE
-        WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.monthly_sales_target
-        ELSE public.user_profiles.monthly_sales_target
-      END,
-      vehicle_plate = CASE
-        WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.vehicle_plate
-        ELSE public.user_profiles.vehicle_plate
-      END,
-      vehicle_capacity_kg = CASE
-        WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.vehicle_capacity_kg
-        ELSE public.user_profiles.vehicle_capacity_kg
-      END,
-      is_active = true,
-      updated_at = now();
+    BEGIN
+      INSERT INTO public.user_profiles (
+        id,
+        branch_id,
+        full_name,
+        email,
+        avatar_url,
+        phone,
+        role,
+        monthly_sales_target,
+        vehicle_plate,
+        vehicle_capacity_kg,
+        is_active
+      )
+      VALUES (
+        NEW.id,
+        v_invite.branch_id,
+        COALESCE(
+          NULLIF(TRIM(v_invite.full_name), ''),
+          NEW.raw_user_meta_data->>'full_name',
+          NEW.raw_user_meta_data->>'name',
+          split_part(v_email, '@', 1)
+        ),
+        v_email,
+        NEW.raw_user_meta_data->>'avatar_url',
+        v_invite.phone,
+        v_invite.role,
+        COALESCE(v_invite.monthly_sales_target, 0),
+        v_invite.vehicle_plate,
+        COALESCE(v_invite.vehicle_capacity_kg, 1500),
+        true
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        branch_id = COALESCE(public.user_profiles.branch_id, EXCLUDED.branch_id),
+        full_name = COALESCE(NULLIF(TRIM(EXCLUDED.full_name), ''), public.user_profiles.full_name),
+        phone = COALESCE(EXCLUDED.phone, public.user_profiles.phone),
+        role = CASE
+          WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.role
+          ELSE public.user_profiles.role
+        END,
+        monthly_sales_target = CASE
+          WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.monthly_sales_target
+          ELSE public.user_profiles.monthly_sales_target
+        END,
+        vehicle_plate = CASE
+          WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.vehicle_plate
+          ELSE public.user_profiles.vehicle_plate
+        END,
+        vehicle_capacity_kg = CASE
+          WHEN public.user_profiles.role = 'pending' THEN EXCLUDED.vehicle_capacity_kg
+          ELSE public.user_profiles.vehicle_capacity_kg
+        END,
+        is_active = true,
+        updated_at = now();
 
-    DELETE FROM public.staff_invitations WHERE id = v_invite.id;
+      DELETE FROM public.staff_invitations WHERE id = v_invite.id;
+    EXCEPTION WHEN OTHERS THEN
+      -- Không chặn tạo user OAuth; claim_my_staff_invitation() sẽ xử lý tiếp khi vào app
+      RAISE WARNING 'handle_new_user invite sync warning for %: %', v_email, SQLERRM;
+    END;
     RETURN NEW;
   END IF;
 
-  INSERT INTO public.user_profiles (id, full_name, email, avatar_url, role)
-  VALUES (
-    NEW.id,
-    COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.raw_user_meta_data->>'name', split_part(NEW.email, '@', 1)),
-    LOWER(TRIM(NEW.email)),
-    NEW.raw_user_meta_data->>'avatar_url',
-    'pending'
-  )
-  ON CONFLICT (id) DO NOTHING;
+  BEGIN
+    INSERT INTO public.user_profiles (id, full_name, email, avatar_url, role)
+    VALUES (
+      NEW.id,
+      COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.raw_user_meta_data->>'name', split_part(v_email, '@', 1)),
+      v_email,
+      NEW.raw_user_meta_data->>'avatar_url',
+      'pending'
+    )
+    ON CONFLICT (id) DO NOTHING;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'handle_new_user fallback warning for %: %', v_email, SQLERRM;
+  END;
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;

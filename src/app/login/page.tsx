@@ -13,14 +13,34 @@ const LOGIN_ERROR_MESSAGES: Record<string, string> = {
 
 const emptySubscribe = () => () => {};
 
-function getUrlLoginError(): string | null {
+function getUrlLoginError(): { message: string; detail?: string } | null {
   const params = new URLSearchParams(window.location.search);
   const errorCode = params.get('error')?.trim();
   if (!errorCode) return null;
-  return (
+  const rawDetail = params.get('detail')?.trim() || '';
+  const lowerDetail = rawDetail.toLowerCase();
+
+  let hint = '';
+  if (lowerDetail.includes('access_denied')) {
+    hint =
+      'Tài khoản Google chưa được cấp quyền Test User trên Google Cloud Console (nếu app đang ở chế độ Testing) hoặc người dùng đã bấm Hủy.';
+  } else if (lowerDetail.includes('database error saving new user')) {
+    hint =
+      'Lỗi Trigger cơ sở dữ liệu khi tạo user mới — vui lòng chạy lại supabase/schema.sql trong Supabase SQL Editor.';
+  } else if (lowerDetail.includes('code verifier') || lowerDetail.includes('invalid grant')) {
+    hint = 'Phiên xác thực PKCE đã hết hạn hoặc bị đổi trình duyệt/tab. Vui lòng bấm Đăng nhập lại.';
+  } else if (lowerDetail.includes('redirect')) {
+    hint = 'URL chuyển hướng chưa khớp cấu hình Redirect URLs trên Supabase Auth.';
+  }
+
+  const baseMessage =
     LOGIN_ERROR_MESSAGES[errorCode] ||
-    'Không thể hoàn tất đăng nhập. Vui lòng thử lại.'
-  );
+    'Không thể hoàn tất đăng nhập. Vui lòng thử lại.';
+
+  return {
+    message: hint ? `${baseMessage} (${hint})` : baseMessage,
+    detail: rawDetail || undefined,
+  };
 }
 
 export default function LoginPage() {
@@ -31,7 +51,8 @@ export default function LoginPage() {
     getUrlLoginError,
     () => null
   );
-  const error = actionError === undefined ? urlError : actionError;
+  const errorMessage = actionError === undefined ? urlError?.message ?? null : actionError;
+  const errorDetail = actionError === undefined ? urlError?.detail : undefined;
   const configured = isSupabaseConfigured();
 
   const handleGoogleOAuth = async () => {
@@ -89,13 +110,20 @@ export default function LoginPage() {
         </div>
 
         <div className="p-5 sm:p-6 space-y-4">
-          {error && (
+          {errorMessage && (
             <div
               role="alert"
               className="flex items-start gap-2 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs"
             >
               <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
-              <span className="break-words">{error}</span>
+              <div className="space-y-1 min-w-0">
+                <div className="break-words">{errorMessage}</div>
+                {errorDetail && (
+                  <div className="text-[11px] font-mono text-red-600/90 break-words">
+                    Chi tiết: {errorDetail}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
