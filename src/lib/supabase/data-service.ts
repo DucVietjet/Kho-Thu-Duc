@@ -1860,6 +1860,14 @@ async function uploadImageToBucket(
 
   throwIfError(uploadError, 'Không thể tải ảnh lên Supabase Storage');
 
+  // Dùng signed URL (1 năm) làm ưu tiên để ảnh luôn hiển thị kể cả khi bucket chưa bật public; fallback sang publicUrl
+  const { data: signedData } = await supabase.storage
+    .from(bucket)
+    .createSignedUrl(storagePath, 60 * 60 * 24 * 365);
+  if (signedData?.signedUrl) {
+    return signedData.signedUrl;
+  }
+
   const { data: publicData } = supabase.storage.from(bucket).getPublicUrl(storagePath);
   if (!publicData?.publicUrl) {
     throw new Error('Không lấy được đường dẫn ảnh công khai sau khi tải lên.');

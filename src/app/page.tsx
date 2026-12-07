@@ -904,7 +904,8 @@ export default function BranchOperationsApp() {
     productId: string,
     lotId: string,
     qtyBoxes: number,
-    note: string
+    note: string,
+    feePercent = 20
   ) => {
     const ord = orders.find((o) => o.id === orderId);
     const prod = products.find((p) => p.id === productId);
@@ -912,6 +913,7 @@ export default function BranchOperationsApp() {
       throw new Error('Không tìm thấy đơn hàng hoặc sản phẩm để hoàn trả.');
     }
 
+    const cleanFee = Math.min(100, Math.max(0, Number.isFinite(feePercent) ? feePercent : 20));
     const unitPrice =
       ord.items.find((i) => i.product_id === productId && i.lot_id === lotId)?.unit_price ??
       ord.items.find((i) => i.product_id === productId)?.unit_price ??
@@ -927,12 +929,13 @@ export default function BranchOperationsApp() {
       p_unit_price: unitPrice,
       p_actor_id: currentUser.id,
       p_note: note,
+      p_fee_percent: cleanFee,
     });
     if (error) {
-      throw new Error(formatSupabaseError(error, 'Không thể xử lý hoàn hàng 80%'));
+      throw new Error(formatSupabaseError(error, 'Không thể xử lý hoàn hàng'));
     }
     await refreshAfterMutation(
-      `Đã nhập hoàn +${Math.trunc(qtyBoxes)} thùng, trừ công nợ/hoàn 80% và ghi nhận 20% lợi nhuận.`
+      `Đã nhập hoàn +${Math.trunc(qtyBoxes)} thùng, hoàn ${100 - cleanFee}% (khấu hao ${cleanFee}%).`
     );
   };
 
@@ -1391,7 +1394,7 @@ export default function BranchOperationsApp() {
                 className="hidden md:inline-flex min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 items-center gap-1.5 cursor-pointer"
               >
                 <QrCode className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Quét QR</span>
+                <span>Tồn kho</span>
               </button>
             )}
 

@@ -117,7 +117,8 @@ interface SalesOrderWorkspaceProps {
     productId: string,
     lotId: string,
     qtyBoxes: number,
-    note: string
+    note: string,
+    feePercent?: number
   ) => Promise<void> | void;
   onOpenPrintSheet?: (order: Order) => void;
   onOpenQrScanner?: () => void;
@@ -270,6 +271,7 @@ export default function SalesOrderWorkspace({
   const [orderLines, setOrderLines] = useState<OrderLineDraft[]>([
     { key: 'line-1', productId: '', lotId: '', qtyBoxes: 10 },
   ]);
+  const [lineSearches, setLineSearches] = useState<Record<string, string>>({});
   const [lineSeq, setLineSeq] = useState(2);
 
   if (qrSelection && qrSelection.seq !== lastQrSeq) {
@@ -329,6 +331,7 @@ export default function SalesOrderWorkspace({
   const [editAction, setEditAction] = useState<'addon' | 'breakage' | 'return80'>('addon');
   const [selectedItemId, setSelectedItemId] = useState<string>('');
   const [actionQty, setActionQty] = useState(2);
+  const [returnFeePercent, setReturnFeePercent] = useState(20);
   const [actionNote, setActionNote] = useState('');
   const [submittingAction, setSubmittingAction] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -1006,13 +1009,15 @@ export default function SalesOrderWorkspace({
           });
         }
       } else if (editAction === 'return80') {
+        const cleanFee = Math.min(100, Math.max(0, Number(returnFeePercent) || 0));
         if (canApproveAdjustments && onProcessReturn80) {
           await onProcessReturn80(
             editingOrder.id,
             selectedOrderItem.product_id,
             selectedOrderItem.lot_id,
             actionQty,
-            cleanNote
+            cleanNote,
+            cleanFee
           );
         } else if (onCreateAdjustmentRequest) {
           await onCreateAdjustmentRequest({
@@ -1502,29 +1507,79 @@ export default function SalesOrderWorkspace({
                     >
                       Chọn Gạch kiến trúc / TBVS *
                     </label>
-                    <select
-                      id={`line-prod-${row.key}`}
-                      value={row.product?.id || ''}
-                      onChange={(e) =>
-                        handleUpdateLine(row.key, { productId: e.target.value })
-                      }
-                      className="w-full min-h-[44px] mt-1 rounded-xl border border-slate-300 px-3 text-sm bg-white"
-                    >
-                      {activeProducts.length === 0 ? (
-                        <option value="">Chưa có sản phẩm đang mở bán</option>
-                      ) : (
-                        activeProducts.map((p) => {
-                          const tierPrice = contractorPricing
-                            ? p.contractor_price
-                            : p.retail_price;
-                          return (
-                            <option key={p.id} value={p.id}>
-                              {getProductSelectLabel(p)} ({formatVND(tierPrice)}/{p.unit_label || 'Thùng'})
-                            </option>
-                          );
-                        })
-                      )}
-                    </select>
+                    <div className="relative mt-1">
+                      <Search
+                        className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="search"
+                        value={lineSearches[row.key] || ''}
+                        onChange={(e) => {
+                          const q = e.target.value;
+                          setLineSearches((prev) => ({ ...prev, [row.key]: q }));
+                          const term = q.trim().toLowerCase();
+                          if (term) {
+                            const matches = activeProducts.filter(
+                              (p) =>
+                                p.sku.toLowerCase().includes(term) ||
+                                p.name.toLowerCase().includes(term) ||
+                                (p.size_label || '').toLowerCase().includes(term) ||
+                                (p.product_group || '').toLowerCase().includes(term)
+                            );
+                            if (matches.length > 0 && !matches.some((m) => m.id === row.product?.id)) {
+                              handleUpdateLine(row.key, { productId: matches[0].id });
+                            }
+                          }
+                        }}
+                        placeholder="Tìm mã SKU, tên, nhóm, kích thước..."
+                        aria-label="Tìm kiếm mẫu sản phẩm"
+                        className="w-full min-h-[38px] pl-8 pr-3 rounded-t-xl border border-b-0 border-slate-300 bg-slate-50 text-xs text-slate-900 focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                    {(() => {
+                      const term = (lineSearches[row.key] || '').trim().toLowerCase();
+                      const filteredProducts = term
+                        ? activeProducts.filter(
+                            (p) =>
+                              p.sku.toLowerCase().includes(term) ||
+                              p.name.toLowerCase().includes(term) ||
+                              (p.size_label || '').toLowerCase().includes(term) ||
+                              (p.product_group || '').toLowerCase().includes(term)
+                          )
+                        : activeProducts;
+                      return (
+                        <select
+                          id={`line-prod-${row.key}`}
+                          value={row.product?.id || ''}
+                          onChange={(e) =>
+                            handleUpdateLine(row.key, { productId: e.target.value })
+                          }
+                          className="w-full min-h-[44px] rounded-b-xl border border-slate-300 px-3 text-sm bg-white"
+                        >
+                          {filteredProducts.length === 0 ? (
+                            <option value="">Không tìm thấy mẫu phù hợp</option>
+                          ) : (
+                            filteredProducts.map((p) => {
+                              const tierPrice = contractorPricing
+                                ? p.contractor_price
+                                : p.retail_price;
+                              return (
+                                <option key={p.id} value={p.id}>
+                                  {getProductSelectLabel(p)} ({formatVND(tierPrice)}/{p.unit_label || 'Thùng'})
+                                </option>
+                              );
+                            })
+                          )}
+                        </select>
+                      );
+                    })()}
+                    {row.product && row.product.contractor_price === row.product.retail_price && (
+                      <p className="text-[11px] text-amber-700 mt-1">
+                        Lưu ý: Mẫu này đang có Giá Cửa hàng = Giá Người tiêu dùng (
+                        {formatVND(row.product.retail_price)}). Có thể chỉnh giá riêng ở Kho → Danh mục hàng.
+                      </p>
+                    )}
                   </div>
 
                   <div>
@@ -2620,6 +2675,44 @@ export default function SalesOrderWorkspace({
                     className="w-full min-h-[44px] mt-1 rounded-xl border border-slate-300 px-3 text-sm font-mono tabular-nums"
                   />
                 </div>
+                {editAction === 'return80' && (
+                  <div>
+                    <label htmlFor="adjust-fee-pct" className="text-xs font-medium text-slate-600">
+                      % Khấu hao hoàn hàng (0 - 100%)
+                    </label>
+                    <input
+                      id="adjust-fee-pct"
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={1}
+                      disabled={submittingAction}
+                      value={returnFeePercent}
+                      onChange={(e) =>
+                        setReturnFeePercent(Math.min(100, Math.max(0, Number(e.target.value) || 0)))
+                      }
+                      className="w-full min-h-[44px] mt-1 rounded-xl border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                    />
+                    {selectedOrderItem && (
+                      <p className="text-[11px] text-slate-600 mt-1 font-mono tabular-nums">
+                        Hoàn khách {100 - returnFeePercent}%:{' '}
+                        {formatVND(
+                          Math.round(
+                            actionQty *
+                              selectedOrderItem.unit_price *
+                              ((100 - returnFeePercent) / 100)
+                          )
+                        )}{' '}
+                        · Khấu hao {returnFeePercent}%:{' '}
+                        {formatVND(
+                          Math.round(
+                            actionQty * selectedOrderItem.unit_price * (returnFeePercent / 100)
+                          )
+                        )}
+                      </p>
+                    )}
+                  </div>
+                )}
                 <div>
                   <label htmlFor="adjust-note" className="text-xs font-medium text-slate-600">
                     Lý do / Ghi chú (Lưu Audit Log)

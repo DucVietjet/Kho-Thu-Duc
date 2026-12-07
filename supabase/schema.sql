@@ -1802,7 +1802,8 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
--- E2. Hàm trực tiếp xử lý hoàn hàng 80% (chỉ dành cho Trưởng chi nhánh - trừ công nợ trước)
+-- E2. Hàm trực tiếp xử lý hoàn hàng (tùy chỉnh % khấu hao, mặc định 20% -> hoàn 80%)
+DROP FUNCTION IF EXISTS public.process_return_80_percent(UUID, UUID, UUID, UUID, INTEGER, NUMERIC, UUID, TEXT);
 CREATE OR REPLACE FUNCTION public.process_return_80_percent(
   p_branch_id UUID,
   p_order_id UUID,
@@ -1811,13 +1812,15 @@ CREATE OR REPLACE FUNCTION public.process_return_80_percent(
   p_qty_boxes INTEGER,
   p_unit_price NUMERIC,
   p_actor_id UUID,
-  p_note TEXT DEFAULT 'Khách hoàn hàng nguyên đai kiện'
+  p_note TEXT DEFAULT 'Khách hoàn hàng nguyên đai kiện',
+  p_fee_percent NUMERIC DEFAULT 20
 )
 RETURNS VOID AS $$
 DECLARE
   v_actor RECORD;
   v_order RECORD;
   v_customer RECORD;
+  v_fee_pct NUMERIC(5, 2) := 20;
   v_original NUMERIC(15, 2);
   v_refund_80 NUMERIC(15, 2);
   v_profit_20 NUMERIC(15, 2);
@@ -1871,8 +1874,13 @@ BEGIN
     RAISE EXCEPTION 'Không tìm thấy lô gạch liên quan';
   END IF;
 
+  v_fee_pct := COALESCE(p_fee_percent, 20);
+  IF v_fee_pct < 0 OR v_fee_pct > 100 THEN
+    RAISE EXCEPTION 'Phần trăm khấu hao hoàn hàng phải từ 0%% đến 100%%';
+  END IF;
+
   v_original := p_qty_boxes * p_unit_price;
-  v_refund_80 := ROUND(v_original * 0.80, 0);
+  v_refund_80 := ROUND(v_original * (100 - v_fee_pct) / 100.0, 0);
   v_profit_20 := v_original - v_refund_80;
 
   UPDATE public.tile_lots
@@ -3544,8 +3552,8 @@ GRANT EXECUTE ON FUNCTION public.approve_adjustment_request(UUID, UUID, BOOLEAN)
 REVOKE ALL ON FUNCTION public.record_breakage_and_replace(UUID, UUID, UUID, UUID, INTEGER, UUID, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.record_breakage_and_replace(UUID, UUID, UUID, UUID, INTEGER, UUID, TEXT) TO authenticated, service_role;
 
-REVOKE ALL ON FUNCTION public.process_return_80_percent(UUID, UUID, UUID, UUID, INTEGER, NUMERIC, UUID, TEXT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.process_return_80_percent(UUID, UUID, UUID, UUID, INTEGER, NUMERIC, UUID, TEXT) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.process_return_80_percent(UUID, UUID, UUID, UUID, INTEGER, NUMERIC, UUID, TEXT, NUMERIC) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.process_return_80_percent(UUID, UUID, UUID, UUID, INTEGER, NUMERIC, UUID, TEXT, NUMERIC) TO authenticated, service_role;
 
 REVOKE ALL ON FUNCTION public.collect_customer_debt(UUID, UUID, UUID, NUMERIC, TEXT, UUID, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.collect_customer_debt(UUID, UUID, UUID, NUMERIC, TEXT, UUID, TEXT) TO authenticated, service_role;
@@ -4137,8 +4145,12 @@ CREATE POLICY "Active users insert own branch audit_logs"
 -- Lưu ý: Không chạy ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY
 -- vì RLS đã bật sẵn bởi supabase_storage_admin.
 -- ============================================================================
-INSERT INTO storage.buckets (id, name, public) VALUES ('pod-images', 'pod-images', true) ON CONFLICT (id) DO NOTHING;
-INSERT INTO storage.buckets (id, name, public) VALUES ('breakage-images', 'breakage-images', true) ON CONFLICT (id) DO NOTHING;
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('pod-images', 'pod-images', true)
+ON CONFLICT (id) DO UPDATE SET public = true;
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('breakage-images', 'breakage-images', true)
+ON CONFLICT (id) DO UPDATE SET public = true;
 
 DROP POLICY IF EXISTS "Public read pod and breakage images" ON storage.objects;
 DROP POLICY IF EXISTS "Drivers and managers upload pod images" ON storage.objects;
