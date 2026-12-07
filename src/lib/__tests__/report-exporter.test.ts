@@ -466,4 +466,74 @@ describe('report-exporter', () => {
     expect(totalRow[8]).toBe(10); // Group III qty from Nov order
     expect(totalRow[9]).toBe(3_400_000); // Group III rev from Nov order
   });
+
+  it('includes anyone who generated sales orders in Sheet 1 regardless of role', () => {
+    const warehouseStaff: UserProfile = {
+      id: 'wh-1',
+      branch_id: 'branch-1',
+      full_name: 'Thu Kho Ban Hang',
+      email: 'wh@example.com',
+      role: 'warehouse',
+      monthly_sales_target: 0,
+    };
+
+    const customOrders: Order[] = [
+      {
+        id: 'ord-wh',
+        branch_id: 'branch-1',
+        order_code: 'DH-WH-01',
+        customer_name: 'CH Thu Duc',
+        customer_phone: '0909000999',
+        delivery_address: 'Thu Duc',
+        sales_id: 'wh-1',
+        sales_name: 'Thu Kho Ban Hang',
+        status: 'delivered',
+        source: 'manual',
+        total_amount: 9_585_000,
+        deposit_amount: 0,
+        paid_amount: 9_585_000,
+        total_weight_kg: 500,
+        created_at: '2026-12-07T08:00:00Z',
+        items: [
+          {
+            id: 'oi-wh',
+            product_id: 'prod-1',
+            lot_id: 'lot-1',
+            qty_boxes: 27,
+            unit_price: 355_000,
+            line_total: 9_585_000,
+            item_type: 'normal',
+          },
+        ],
+      },
+    ];
+
+    const wb = buildBranchReportWorkbook({
+      branchName: 'Kho Thủ Đức',
+      branchCode: 'CN-HCM-TD',
+      periodMode: 'month',
+      selectedYear: '2026',
+      selectedMonth: '12',
+      staffList: [staffManager, warehouseStaff],
+      products: [prodTileGroupI],
+      lots,
+      orders: customOrders,
+      returns: [],
+      expenses: [],
+      cashflow: [],
+      monthlySalesTargets: [],
+      defaultBranchTarget: 0,
+    });
+
+    const s1 = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['Doanh so NVKD theo nhom hang'], {
+      header: 1,
+    });
+    const whRow = s1.find((r) => r[0] === 'Thu Kho Ban Hang');
+    expect(whRow).toBeDefined();
+    expect(whRow![3]).toBe(1);
+    expect(whRow![4]).toBe(27);
+    expect(whRow![5]).toBe(9_585_000);
+    expect(whRow![17]).toBe(9_585_000);
+    expect(whRow![18]).toBe(9_585_000);
+  });
 });

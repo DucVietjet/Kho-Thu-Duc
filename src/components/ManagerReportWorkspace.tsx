@@ -23,6 +23,7 @@ import {
 } from '@/types/domain';
 import { formatVND } from '@/lib/demo-data';
 import {
+  collectSalesContributors,
   exportBranchReportWorkbook,
   resolvePeriodTargetForBranch,
   resolvePeriodTargetForStaff,
@@ -141,8 +142,12 @@ export default function ManagerReportWorkspace({
   const [reviewError, setReviewError] = useState<string | null>(null);
 
   const salesStaff = useMemo(
-    () => staffList.filter((s) => s.role === 'sales' || s.role === 'branch_manager'),
-    [staffList]
+    () => collectSalesContributors(staffList, orders, returns),
+    [staffList, orders, returns]
+  );
+  const targetableSalesStaff = useMemo(
+    () => salesStaff.filter((s) => s.id !== '__unassigned__'),
+    [salesStaff]
   );
   const productsById = useMemo(
     () => new Map(products.map((p) => [p.id, p])),
@@ -283,12 +288,15 @@ export default function ManagerReportWorkspace({
     const salesBreakdown = salesStaff
       .map((st) => {
         const stOrders = orders.filter(
-          (o) => o.sales_id === st.id && matchPeriod(o.created_at) && o.status !== 'cancelled'
+          (o) =>
+            (o.sales_id?.trim() || '__unassigned__') === st.id &&
+            matchPeriod(o.created_at) &&
+            o.status !== 'cancelled'
         );
         const stReturns = returns.filter(
           (r) =>
             matchPeriod(r.created_at) &&
-            ordersById.get(r.order_id)?.sales_id === st.id
+            (ordersById.get(r.order_id)?.sales_id?.trim() || '__unassigned__') === st.id
         );
         const stReturnedVal = stReturns.reduce((s, r) => s + r.original_value, 0);
         const booked = stOrders.reduce((s, o) => s + o.total_amount, 0);
@@ -296,13 +304,16 @@ export default function ManagerReportWorkspace({
           .filter((o) => o.status === 'delivered')
           .reduce((s, o) => s + o.total_amount, 0);
         const realized = Math.max(0, delivered - stReturnedVal);
-        const target = resolvePeriodTargetForStaff(
-          st,
-          periodMode,
-          selectedYear,
-          monthNum,
-          monthlySalesTargets
-        );
+        const target =
+          st.id === '__unassigned__'
+            ? 0
+            : resolvePeriodTargetForStaff(
+                st,
+                periodMode,
+                selectedYear,
+                monthNum,
+                monthlySalesTargets
+              );
         const pct = target > 0 ? Math.round((realized / target) * 100) : 0;
         return {
           staff: st,
@@ -312,7 +323,7 @@ export default function ManagerReportWorkspace({
           pct,
         };
       })
-      .sort((a, b) => b.realized - a.realized);
+      .sort((a, b) => b.realized - a.realized || b.booked - a.booked);
 
     // Dữ liệu biểu đồ Chi nhánh (12 tháng nếu xem Theo Năm, hoặc 4 tuần nếu xem Theo Tháng)
     const branchChartSeries: Array<{
@@ -587,7 +598,7 @@ export default function ManagerReportWorkspace({
     setBranchTargetInput(String(branchRec ? branchRec.target_amount : fallbackBranch));
 
     const nextMap: Record<string, string> = {};
-    for (const st of salesStaff) {
+    for (const st of targetableSalesStaff) {
       const repRec = monthlySalesTargets.find(
         (t) => t.target_month === monthKey && t.sales_id === st.id
       );
@@ -611,7 +622,7 @@ export default function ManagerReportWorkspace({
     setTargetError(null);
 
     const parsedBranchTarget = Math.max(0, Math.round(Number(branchTargetInput) || 0));
-    const salesTargets = salesStaff.map((st) => ({
+    const salesTargets = targetableSalesStaff.map((st) => ({
       sales_id: st.id,
       target_amount: Math.max(0, Math.round(Number(salesTargetInputs[st.id]) || 0)),
     }));
@@ -1718,15 +1729,15 @@ export default function ManagerReportWorkspace({
 
             <div className="space-y-2">
               <div className="text-xs font-semibold text-slate-700">
-                Chỉ tiêu từng Trưởng CN &amp; NVKD ({salesStaff.length})
+                Chỉ tiêu từng Trưởng CN &amp; NVKD ({targetableSalesStaff.length})
               </div>
-              {salesStaff.length === 0 ? (
+              {targetableSalesStaff.length === 0 ? (
                 <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
                   Chưa có tài khoản bán hàng trong chi nhánh.
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {salesStaff.map((st) => (
+                  {targetableSalesStaff.map((st) => (
                     <div
                       key={st.id}
                       className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-slate-200 p-2.5"

@@ -137,6 +137,56 @@ function getProductGroupKey(prod: TileProduct | undefined): 'I' | 'II' | 'III' |
   return 'I';
 }
 
+export function collectSalesContributors(
+  staffList: UserProfile[],
+  orders: Order[],
+  returns: ReturnRecord[]
+): UserProfile[] {
+  const byId = new Map<string, UserProfile>();
+  const staffById = new Map(staffList.map((s) => [s.id, s]));
+
+  for (const s of staffList) {
+    if (s.role === 'sales' || s.role === 'branch_manager') {
+      byId.set(s.id, s);
+    }
+  }
+
+  const ordersById = new Map(orders.map((o) => [o.id, o]));
+  const ensureContributor = (salesId?: string, salesName?: string, branchId?: string) => {
+    const cleanId = salesId?.trim() || '__unassigned__';
+    if (byId.has(cleanId)) return;
+    const existing = cleanId !== '__unassigned__' ? staffById.get(cleanId) : undefined;
+    if (existing) {
+      byId.set(cleanId, existing);
+      return;
+    }
+    byId.set(cleanId, {
+      id: cleanId,
+      branch_id: branchId || '',
+      full_name:
+        cleanId === '__unassigned__'
+          ? 'Chưa gán người bán'
+          : salesName?.trim() || 'Nhân sự chi nhánh',
+      email: '',
+      role: 'sales',
+      monthly_sales_target: 0,
+    });
+  };
+
+  for (const ord of orders) {
+    if (ord.status === 'cancelled') continue;
+    ensureContributor(ord.sales_id, ord.sales_name, ord.branch_id);
+  }
+  for (const ret of returns) {
+    const linked = ordersById.get(ret.order_id);
+    if (linked) {
+      ensureContributor(linked.sales_id, linked.sales_name, linked.branch_id);
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
 export function buildBranchReportWorkbook(params: BranchReportExportParams): XLSX.WorkBook {
   const {
     branchName,
@@ -171,74 +221,87 @@ export function buildBranchReportWorkbook(params: BranchReportExportParams): XLS
 
   const productsById = new Map(products.map((p) => [p.id, p]));
   const ordersById = new Map(orders.map((o) => [o.id, o]));
-  const salesStaff = staffList.filter(
-    (s) => s.role === 'sales' || s.role === 'branch_manager'
-  );
 
   const periodOrders = orders.filter((o) => o.status !== 'cancelled' && matchPeriod(o.created_at));
   const periodReturns = returns.filter((r) => matchPeriod(r.created_at));
   const periodCashflow = cashflow.filter((c) => matchPeriod(c.tx_date));
   const periodExpenses = expenses.filter((e) => matchPeriod(e.expense_date));
+  const salesStaff = collectSalesContributors(staffList, periodOrders, periodReturns);
 
   // --- SHEET 1: DOANH SỐ NVKD THEO NHÓM HÀNG ---
   type GroupKey = 'I' | 'II' | 'III' | 'IV' | 'V' | 'TBVS';
   const groupKeys: GroupKey[] = [...ARCHITECTURAL_GROUPS, 'TBVS'];
 
-  const salesRows = salesStaff.map((staff) => {
-    const stOrders = periodOrders.filter((o) => o.sales_id === staff.id);
-    const groupTotals: Record<GroupKey, { qty: number; amount: number }> = {
-      I: { qty: 0, amount: 0 },
-      II: { qty: 0, amount: 0 },
-      III: { qty: 0, amount: 0 },
-      IV: { qty: 0, amount: 0 },
-      V: { qty: 0, amount: 0 },
-      TBVS: { qty: 0, amount: 0 },
-    };
+  const salesRows = salesStaff
+    .map((staff) => {
+      const stOrders = periodOrders.filter(
+        (o) => (o.sales_id?.trim() || '__unassigned__') === staff.id
+      );
+      const groupTotals: Record<GroupKey, { qty: number; amount: number }> = {
+        I: { qty: 0, amount: 0 },
+        II: { qty: 0, amount: 0 },
+        III: { qty: 0, amount: 0 },
+        IV: { qty: 0, amount: 0 },
+        V: { qty: 0, amount: 0 },
+        TBVS: { qty: 0, amount: 0 },
+      };
 
-    let bookedAmount = 0;
-    let deliveredAmount = 0;
-    let totalQty = 0;
+      let bookedAmount = 0;
+      let deliveredAmount = 0;
+      let totalQty = 0;
 
-    for (const ord of stOrders) {
-      bookedAmount += ord.total_amount || 0;
-      if (ord.status === 'delivered') {
-        deliveredAmount += ord.total_amount || 0;
+      for (const ord of stOrders) {
+        bookedAmount += ord.total_amount || 0;
+        if (ord.status === 'delivered') {
+          deliveredAmount += ord.total_amount || 0;
+        }
+        for (const item of ord.items) {
+          if (item.item_type === 'breakage_replacement') continue;
+          const prod = productsById.get(item.product_id);
+          const gk = getProductGroupKey(prod);
+          groupTotals[gk].qty += item.qty_boxes;
+          groupTotals[gk].amount += item.line_total;
+          totalQty += item.qty_boxes;
+        }
       }
-      for (const item of ord.items) {
-        if (item.item_type === 'breakage_replacement') continue;
-        const prod = productsById.get(item.product_id);
-        const gk = getProductGroupKey(prod);
-        groupTotals[gk].qty += item.qty_boxes;
-        groupTotals[gk].amount += item.line_total;
-        totalQty += item.qty_boxes;
-      }
-    }
 
-    const returnedBySales = periodReturns
-      .filter((r) => ordersById.get(r.order_id)?.sales_id === staff.id)
-      .reduce((sum, r) => sum + (r.original_value || 0), 0);
+      const returnedBySales = periodReturns
+        .filter((r) => {
+          const linked = ordersById.get(r.order_id);
+          return (linked?.sales_id?.trim() || '__unassigned__') === staff.id;
+        })
+        .reduce((sum, r) => sum + (r.original_value || 0), 0);
 
-    const realizedAmount = Math.max(0, deliveredAmount - returnedBySales);
-    const targetAmount = resolvePeriodTargetForStaff(
-      staff,
-      periodMode,
-      selectedYear,
-      targetMonthNum,
-      monthlySalesTargets
+      const realizedAmount = Math.max(0, deliveredAmount - returnedBySales);
+      const targetAmount =
+        staff.id === '__unassigned__'
+          ? 0
+          : resolvePeriodTargetForStaff(
+              staff,
+              periodMode,
+              selectedYear,
+              targetMonthNum,
+              monthlySalesTargets
+            );
+      const kpiPct = targetAmount > 0 ? Math.round((realizedAmount / targetAmount) * 100) : 0;
+
+      return {
+        staff,
+        targetAmount,
+        orderCount: stOrders.length,
+        totalQty,
+        bookedAmount,
+        realizedAmount,
+        kpiPct,
+        groupTotals,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.realizedAmount - a.realizedAmount ||
+        b.bookedAmount - a.bookedAmount ||
+        a.staff.full_name.localeCompare(b.staff.full_name, 'vi')
     );
-    const kpiPct = targetAmount > 0 ? Math.round((realizedAmount / targetAmount) * 100) : 0;
-
-    return {
-      staff,
-      targetAmount,
-      orderCount: stOrders.length,
-      totalQty,
-      bookedAmount,
-      realizedAmount,
-      kpiPct,
-      groupTotals,
-    };
-  });
 
   const sheet1Header = [
     'Nhân sự (Trưởng CN / NVKD)',
