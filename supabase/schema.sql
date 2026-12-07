@@ -2302,6 +2302,106 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
+-- K. Trưởng chi nhánh tự tạo, chọn hoặc cập nhật mã chi nhánh ngay trên web
+CREATE OR REPLACE FUNCTION public.setup_or_update_branch(
+  p_actor_id UUID,
+  p_branch_id UUID DEFAULT NULL,
+  p_code TEXT DEFAULT '',
+  p_name TEXT DEFAULT '',
+  p_address TEXT DEFAULT NULL,
+  p_phone TEXT DEFAULT NULL,
+  p_monthly_target NUMERIC DEFAULT 0
+)
+RETURNS UUID AS $$
+DECLARE
+  v_actor RECORD;
+  v_code TEXT;
+  v_name TEXT;
+  v_target NUMERIC(15, 2);
+  v_branch_id UUID;
+BEGIN
+  IF auth.uid() IS NOT NULL AND p_actor_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'Không khớp danh tính người dùng';
+  END IF;
+
+  SELECT * INTO v_actor
+  FROM public.user_profiles
+  WHERE id = p_actor_id AND role = 'branch_manager' AND is_active = true;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Chỉ Trưởng chi nhánh mới được thiết lập hoặc chỉnh sửa mã chi nhánh';
+  END IF;
+
+  v_code := UPPER(TRIM(COALESCE(p_code, '')));
+  v_name := TRIM(COALESCE(p_name, ''));
+  v_target := GREATEST(0, COALESCE(p_monthly_target, 0));
+
+  IF p_branch_id IS NOT NULL AND v_code = '' AND v_name = '' THEN
+    SELECT id INTO v_branch_id FROM public.branches WHERE id = p_branch_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Không tìm thấy chi nhánh đã chọn';
+    END IF;
+  ELSIF p_branch_id IS NOT NULL THEN
+    IF v_code = '' OR v_name = '' THEN
+      RAISE EXCEPTION 'Vui lòng nhập đầy đủ Mã chi nhánh và Tên chi nhánh';
+    END IF;
+
+    UPDATE public.branches
+    SET code = v_code,
+        name = v_name,
+        address = NULLIF(TRIM(COALESCE(p_address, '')), ''),
+        phone = NULLIF(TRIM(COALESCE(p_phone, '')), ''),
+        monthly_target = v_target
+    WHERE id = p_branch_id
+    RETURNING id INTO v_branch_id;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Không tìm thấy chi nhánh cần cập nhật';
+    END IF;
+  ELSE
+    IF v_code = '' OR v_name = '' THEN
+      RAISE EXCEPTION 'Vui lòng nhập đầy đủ Mã chi nhánh và Tên chi nhánh';
+    END IF;
+
+    INSERT INTO public.branches (code, name, address, phone, monthly_target)
+    VALUES (
+      v_code,
+      v_name,
+      NULLIF(TRIM(COALESCE(p_address, '')), ''),
+      NULLIF(TRIM(COALESCE(p_phone, '')), ''),
+      v_target
+    )
+    ON CONFLICT (code) DO UPDATE
+    SET name = EXCLUDED.name,
+        address = COALESCE(EXCLUDED.address, public.branches.address),
+        phone = COALESCE(EXCLUDED.phone, public.branches.phone),
+        monthly_target = CASE
+          WHEN EXCLUDED.monthly_target > 0 THEN EXCLUDED.monthly_target
+          ELSE public.branches.monthly_target
+        END
+    RETURNING id INTO v_branch_id;
+  END IF;
+
+  UPDATE public.user_profiles
+  SET branch_id = v_branch_id,
+      updated_at = now()
+  WHERE id = p_actor_id;
+
+  INSERT INTO public.audit_logs (branch_id, actor_id, action, table_name, record_id, new_data, reason)
+  VALUES (
+    v_branch_id,
+    p_actor_id,
+    'SETUP_OR_UPDATE_BRANCH',
+    'branches',
+    v_branch_id,
+    jsonb_build_object('code', v_code, 'name', v_name, 'monthly_target', v_target),
+    'Trưởng chi nhánh cập nhật mã chi nhánh trực tiếp trên web'
+  );
+
+  RETURN v_branch_id;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
 -- Phân quyền EXECUTE cho RPCs
 REVOKE ALL ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.create_branch_order(UUID, UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, NUMERIC, TEXT, TEXT, JSONB, UUID) TO authenticated, service_role;
@@ -2338,6 +2438,9 @@ GRANT EXECUTE ON FUNCTION public.add_order_addon_item(UUID, UUID, UUID, INTEGER,
 
 REVOKE ALL ON FUNCTION public.warehouse_stocktake_adjust(UUID, UUID, INTEGER, BOOLEAN, UUID, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.warehouse_stocktake_adjust(UUID, UUID, INTEGER, BOOLEAN, UUID, TEXT) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.setup_or_update_branch(UUID, UUID, TEXT, TEXT, TEXT, TEXT, NUMERIC) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.setup_or_update_branch(UUID, UUID, TEXT, TEXT, TEXT, TEXT, NUMERIC) TO authenticated, service_role;
 
 -- ============================================================================
 -- 18. ROW LEVEL SECURITY (RLS) - MA TRẬN PHÂN QUYỀN TẠI TẦNG DATABASE
@@ -2429,14 +2532,23 @@ DROP POLICY IF EXISTS "Manager reads branch audit_logs" ON audit_logs;
 DROP POLICY IF EXISTS "Active users insert own branch audit_logs" ON audit_logs;
 
 -- 18.1 branches
+DROP POLICY IF EXISTS "Manager inserts branches" ON branches;
+
 CREATE POLICY "Active users read branches"
   ON branches FOR SELECT TO authenticated
-  USING (public.current_user_role() <> 'pending' AND id = public.current_user_branch_id());
+  USING (
+    public.current_user_role() = 'branch_manager'
+    OR (public.current_user_role() <> 'pending' AND id = public.current_user_branch_id())
+  );
+
+CREATE POLICY "Manager inserts branches"
+  ON branches FOR INSERT TO authenticated
+  WITH CHECK (public.current_user_role() = 'branch_manager');
 
 CREATE POLICY "Manager updates own branch"
   ON branches FOR UPDATE TO authenticated
-  USING (public.current_user_role() = 'branch_manager' AND id = public.current_user_branch_id())
-  WITH CHECK (public.current_user_role() = 'branch_manager' AND id = public.current_user_branch_id());
+  USING (public.current_user_role() = 'branch_manager' AND (id = public.current_user_branch_id() OR public.current_user_branch_id() IS NULL))
+  WITH CHECK (public.current_user_role() = 'branch_manager');
 
 -- 18.2 user_profiles
 CREATE POLICY "Users read own profile"

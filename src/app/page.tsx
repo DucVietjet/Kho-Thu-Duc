@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
+  Branch,
   Order,
   ROLE_LABELS,
   ROLE_PERMISSIONS,
@@ -23,10 +24,12 @@ import {
   driverAcceptOrderRpc,
   driverConfirmDeliveryRpc,
   exportOrderRpc,
+  fetchBranchesForManager,
   fetchBranchSnapshot,
   fetchCurrentUserProfile,
   formatSupabaseError,
   recordOperatingExpenseRpc,
+  setupOrUpdateBranchRpc,
   type StaffProfilePatch,
   updateStaffProfile,
   uploadPodImage,
@@ -53,6 +56,7 @@ import QrScannerModal from '@/components/QrScannerModal';
 import {
   AlertCircle,
   BarChart3,
+  Building2,
   CheckCircle2,
   Clock,
   FileSpreadsheet,
@@ -60,6 +64,7 @@ import {
   Lock,
   LogOut,
   MoreHorizontal,
+  Pencil,
   QrCode,
   RefreshCw,
   ShoppingCart,
@@ -108,6 +113,17 @@ export default function BranchOperationsApp() {
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; tone: 'success' | 'warning' } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Quản lý / thiết lập mã chi nhánh trực tiếp trên web cho Trưởng chi nhánh
+  const [availableBranches, setAvailableBranches] = useState<Branch[]>([]);
+  const [branchModalOpen, setBranchModalOpen] = useState(false);
+  const [branchFormCode, setBranchFormCode] = useState('CN-HCM-TD');
+  const [branchFormName, setBranchFormName] = useState('Chi nhánh Kho Thủ Đức');
+  const [branchFormAddress, setBranchFormAddress] = useState('');
+  const [branchFormPhone, setBranchFormPhone] = useState('');
+  const [branchFormTarget, setBranchFormTarget] = useState('1500000000');
+  const [branchFormSaving, setBranchFormSaving] = useState(false);
+  const [branchFormError, setBranchFormError] = useState<string | null>(null);
 
   // Modals: Import Excel/PDF, In/Zalo phiếu đơn, In tem QR, Quét QR
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -167,6 +183,19 @@ export default function BranchOperationsApp() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [mobileMoreOpen]);
+
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'branch_manager' || currentUser.branch_id) return;
+    let active = true;
+    void fetchBranchesForManager()
+      .then((list) => {
+        if (active) setAvailableBranches(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [currentUser]);
 
   const fetchSessionPayload = useCallback(async (): Promise<{
     redirectLogin?: boolean;
@@ -457,35 +486,192 @@ export default function BranchOperationsApp() {
   }
 
   if (!currentUser.branch_id) {
+    const canSelfConfigureBranch = currentUser.role === 'branch_manager';
+
+    const handleAttachOrCreateBranch = async (e: React.FormEvent) => {
+      e.preventDefault();
+      setBranchFormError(null);
+      setBranchFormSaving(true);
+      try {
+        const newBranchId = await setupOrUpdateBranchRpc({
+          actorId: currentUser.id,
+          code: branchFormCode,
+          name: branchFormName,
+          address: branchFormAddress,
+          phone: branchFormPhone,
+          monthlyTarget: Number(branchFormTarget) || 0,
+        });
+        setCurrentUser((prev) => (prev ? { ...prev, branch_id: newBranchId } : prev));
+        await handleRetryLoad();
+        showToast(`Đã gắn chi nhánh ${branchFormCode.toUpperCase()} thành công.`);
+      } catch (err) {
+        setBranchFormError(formatSupabaseError(err, 'Không thể thiết lập chi nhánh'));
+      } finally {
+        setBranchFormSaving(false);
+      }
+    };
+
+    const handleSelectExistingBranch = async (branchIdToAttach: string) => {
+      setBranchFormError(null);
+      setBranchFormSaving(true);
+      try {
+        await setupOrUpdateBranchRpc({
+          actorId: currentUser.id,
+          branchId: branchIdToAttach,
+        });
+        setCurrentUser((prev) => (prev ? { ...prev, branch_id: branchIdToAttach } : prev));
+        await handleRetryLoad();
+      } catch (err) {
+        setBranchFormError(formatSupabaseError(err, 'Không thể chọn chi nhánh'));
+      } finally {
+        setBranchFormSaving(false);
+      }
+    };
+
     return (
       <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4">
-        <div className="max-w-md w-full bg-white rounded-xl border border-amber-300 p-6 space-y-4">
-          <div role="alert" className="flex items-start gap-3 text-slate-800">
-            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+        <div className="max-w-lg w-full bg-white rounded-xl border border-slate-200 p-6 space-y-5">
+          <div className="flex items-start gap-3">
+            <div className="p-2.5 rounded-lg bg-slate-900 text-white shrink-0">
+              <Building2 className="w-5 h-5" aria-hidden="true" />
+            </div>
             <div className="space-y-1">
-              <h2 className="text-base font-bold text-slate-900">Tài khoản chưa gắn chi nhánh</h2>
+              <h2 className="text-base font-bold text-slate-900">
+                {canSelfConfigureBranch ? 'Thiết lập Chi nhánh làm việc' : 'Tài khoản chưa gắn chi nhánh'}
+              </h2>
               <p className="text-xs text-slate-600">
-                Hồ sơ của bạn ({currentUser.email}) chưa có mã chi nhánh (branch_id). Vui lòng kiểm tra cấu hình bảng user_profiles trên Supabase.
+                {canSelfConfigureBranch
+                  ? `Tài khoản Trưởng chi nhánh (${currentUser.email}) có thể tự nhập hoặc chọn mã chi nhánh trực tiếp tại đây.`
+                  : `Hồ sơ của bạn (${currentUser.email}) chưa được gắn mã chi nhánh. Vui lòng liên hệ Trưởng chi nhánh.`}
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap gap-2 justify-end">
-            <button
-              type="button"
-              onClick={handleRetryLoad}
-              className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
-            >
-              Tải lại
-            </button>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" aria-hidden="true" />
-              <span>Đăng xuất</span>
-            </button>
-          </div>
+
+          {branchFormError && (
+            <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+              {branchFormError}
+            </div>
+          )}
+
+          {canSelfConfigureBranch ? (
+            <div className="space-y-4">
+              {availableBranches.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-slate-700">Chọn nhanh chi nhánh có sẵn</div>
+                  <div className="space-y-2">
+                    {availableBranches.map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        disabled={branchFormSaving}
+                        onClick={() => handleSelectExistingBranch(b.id)}
+                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg border border-slate-200 hover:border-slate-400 hover:bg-slate-50 flex items-center justify-between text-left cursor-pointer disabled:opacity-50"
+                      >
+                        <div>
+                          <div className="text-xs font-bold text-slate-900">{b.name}</div>
+                          <div className="text-[11px] font-mono text-slate-500">Mã: {b.code}</div>
+                        </div>
+                        <span className="text-xs font-semibold text-emerald-700">Chọn</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <form onSubmit={handleAttachOrCreateBranch} className="space-y-3 border-t border-slate-100 pt-4">
+                <div className="text-xs font-semibold text-slate-700">Hoặc nhập / tạo Mã chi nhánh mới</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="setup-branch-code" className="text-xs font-medium text-slate-600">
+                      Mã chi nhánh
+                    </label>
+                    <input
+                      id="setup-branch-code"
+                      required
+                      value={branchFormCode}
+                      onChange={(e) => setBranchFormCode(e.target.value.toUpperCase())}
+                      placeholder="VD: CN-HCM-TD"
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="setup-branch-name" className="text-xs font-medium text-slate-600">
+                      Tên chi nhánh
+                    </label>
+                    <input
+                      id="setup-branch-name"
+                      required
+                      value={branchFormName}
+                      onChange={(e) => setBranchFormName(e.target.value)}
+                      placeholder="VD: Chi nhánh Kho Thủ Đức"
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="setup-branch-addr" className="text-xs font-medium text-slate-600">
+                      Địa chỉ
+                    </label>
+                    <input
+                      id="setup-branch-addr"
+                      value={branchFormAddress}
+                      onChange={(e) => setBranchFormAddress(e.target.value)}
+                      placeholder="Quận Thủ Đức, TP.HCM"
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="setup-branch-phone" className="text-xs font-medium text-slate-600">
+                      Số điện thoại
+                    </label>
+                    <input
+                      id="setup-branch-phone"
+                      value={branchFormPhone}
+                      onChange={(e) => setBranchFormPhone(e.target.value)}
+                      placeholder="0909..."
+                      className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 justify-end pt-2">
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <LogOut className="w-4 h-4" aria-hidden="true" />
+                    <span>Đăng xuất</span>
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={branchFormSaving}
+                    className="min-h-[44px] px-5 rounded-lg bg-[#059669] hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {branchFormSaving ? 'Đang lưu...' : 'Lưu & Vào hệ thống'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2 justify-end">
+              <button
+                type="button"
+                onClick={handleRetryLoad}
+                className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+              >
+                Tải lại
+              </button>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" aria-hidden="true" />
+                <span>Đăng xuất</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -889,8 +1075,28 @@ export default function BranchOperationsApp() {
               <div className="font-bold text-sm text-slate-900 truncate">
                 {branch?.name || 'Chi nhánh Kho Thủ Đức'}
               </div>
-              <div className="text-xs text-slate-500 font-mono truncate">
-                Mã chi nhánh: {branch?.code || 'Đang tải'}
+              <div className="flex items-center gap-2 text-xs text-slate-500 font-mono truncate">
+                <span>Mã chi nhánh: {branch?.code || 'Đang tải'}</span>
+                {isManager && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBranchFormCode(branch?.code || 'CN-HCM-TD');
+                      setBranchFormName(branch?.name || 'Chi nhánh Kho Thủ Đức');
+                      setBranchFormAddress(branch?.address || '');
+                      setBranchFormPhone(branch?.phone || '');
+                      setBranchFormTarget(String(branch?.monthly_target ?? 1500000000));
+                      setBranchFormError(null);
+                      setBranchModalOpen(true);
+                      void fetchBranchesForManager().then(setAvailableBranches).catch(() => {});
+                    }}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[11px] font-sans font-semibold text-slate-700 cursor-pointer"
+                    title="Điều chỉnh mã và thông tin chi nhánh"
+                  >
+                    <Pencil className="w-3 h-3" aria-hidden="true" />
+                    <span>Sửa mã CN</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -1388,6 +1594,185 @@ export default function BranchOperationsApp() {
           allowedTabs.warehouse ? handleSelectQrForWarehouse : undefined
         }
       />
+
+      {branchModalOpen && isManager && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="branch-settings-title"
+          className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-xl max-w-lg w-full p-5 space-y-4 border border-slate-200 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 id="branch-settings-title" className="font-bold text-base text-slate-900">
+                Chỉnh sửa / Đổi Mã Chi nhánh
+              </h3>
+              <button
+                type="button"
+                onClick={() => setBranchModalOpen(false)}
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                aria-label="Đóng"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {branchFormError && (
+              <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                {branchFormError}
+              </div>
+            )}
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setBranchFormError(null);
+                setBranchFormSaving(true);
+                try {
+                  await setupOrUpdateBranchRpc({
+                    actorId: currentUser.id,
+                    branchId: branch?.id || currentUser.branch_id,
+                    code: branchFormCode,
+                    name: branchFormName,
+                    address: branchFormAddress,
+                    phone: branchFormPhone,
+                    monthlyTarget: Number(branchFormTarget) || 0,
+                  });
+                  setBranchModalOpen(false);
+                  await refreshAfterMutation(`Đã cập nhật mã chi nhánh ${branchFormCode.toUpperCase()}.`);
+                } catch (err) {
+                  setBranchFormError(formatSupabaseError(err, 'Không thể cập nhật chi nhánh'));
+                } finally {
+                  setBranchFormSaving(false);
+                }
+              }}
+              className="space-y-3"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="edit-branch-code" className="text-xs font-medium text-slate-600">
+                    Mã chi nhánh
+                  </label>
+                  <input
+                    id="edit-branch-code"
+                    required
+                    value={branchFormCode}
+                    onChange={(e) => setBranchFormCode(e.target.value.toUpperCase())}
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-branch-name" className="text-xs font-medium text-slate-600">
+                    Tên chi nhánh
+                  </label>
+                  <input
+                    id="edit-branch-name"
+                    required
+                    value={branchFormName}
+                    onChange={(e) => setBranchFormName(e.target.value)}
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="edit-branch-addr" className="text-xs font-medium text-slate-600">
+                    Địa chỉ
+                  </label>
+                  <input
+                    id="edit-branch-addr"
+                    value={branchFormAddress}
+                    onChange={(e) => setBranchFormAddress(e.target.value)}
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-branch-phone" className="text-xs font-medium text-slate-600">
+                    Số điện thoại
+                  </label>
+                  <input
+                    id="edit-branch-phone"
+                    value={branchFormPhone}
+                    onChange={(e) => setBranchFormPhone(e.target.value)}
+                    className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="edit-branch-target" className="text-xs font-medium text-slate-600">
+                  Chỉ tiêu doanh số tháng (VNĐ)
+                </label>
+                <input
+                  id="edit-branch-target"
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={branchFormTarget}
+                  onChange={(e) => setBranchFormTarget(e.target.value)}
+                  className="w-full min-h-[44px] mt-1 rounded-lg border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-2 justify-end pt-2">
+                <button
+                  type="button"
+                  onClick={() => setBranchModalOpen(false)}
+                  className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={branchFormSaving}
+                  className="min-h-[44px] px-5 rounded-lg bg-[#059669] hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {branchFormSaving ? 'Đang lưu...' : 'Lưu thông tin chi nhánh'}
+                </button>
+              </div>
+            </form>
+
+            {availableBranches.length > 1 && (
+              <div className="border-t border-slate-200 pt-3 space-y-2">
+                <div className="text-xs font-semibold text-slate-700">Chuyển sang chi nhánh khác</div>
+                <div className="space-y-1.5">
+                  {availableBranches
+                    .filter((b) => b.id !== currentUser.branch_id)
+                    .map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        disabled={branchFormSaving}
+                        onClick={async () => {
+                          setBranchFormSaving(true);
+                          try {
+                            await setupOrUpdateBranchRpc({
+                              actorId: currentUser.id,
+                              branchId: b.id,
+                            });
+                            setCurrentUser((prev) => (prev ? { ...prev, branch_id: b.id } : prev));
+                            setBranchModalOpen(false);
+                            await handleRetryLoad();
+                            showToast(`Đã chuyển sang chi nhánh ${b.code}.`);
+                          } catch (err) {
+                            setBranchFormError(formatSupabaseError(err, 'Không thể chuyển chi nhánh'));
+                          } finally {
+                            setBranchFormSaving(false);
+                          }
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 flex items-center justify-between text-left cursor-pointer"
+                      >
+                        <span className="text-xs font-semibold text-slate-800">
+                          {b.name} ({b.code})
+                        </span>
+                        <span className="text-xs font-semibold text-emerald-700">Chuyển</span>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

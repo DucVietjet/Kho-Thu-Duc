@@ -1578,3 +1578,111 @@ export async function uploadBreakageImage(
 ): Promise<string> {
   return uploadImageToBucket('breakage-images', orderId, file, branchId);
 }
+
+export async function fetchBranchesForManager(): Promise<Branch[]> {
+  const supabase = createClient();
+  const { data, error } = await supabase
+    .from('branches')
+    .select('id, code, name, address, phone, monthly_target, external_ref_id, sync_status, created_at')
+    .order('created_at', { ascending: true });
+
+  throwIfError(error, 'Không thể tải danh sách chi nhánh');
+  return (data || []).map((row) => ({
+    id: String(row.id),
+    code: String(row.code),
+    name: String(row.name),
+    address: row.address ? String(row.address) : undefined,
+    phone: row.phone ? String(row.phone) : undefined,
+    monthly_target: Number(row.monthly_target ?? 0),
+    external_ref_id: row.external_ref_id ? String(row.external_ref_id) : undefined,
+    sync_status: (row.sync_status as Branch['sync_status']) || 'pending',
+    created_at: row.created_at ? String(row.created_at) : undefined,
+  }));
+}
+
+export interface SetupOrUpdateBranchInput {
+  actorId: string;
+  branchId?: string | null;
+  code?: string;
+  name?: string;
+  address?: string | null;
+  phone?: string | null;
+  monthlyTarget?: number;
+}
+
+export async function setupOrUpdateBranchRpc(
+  input: SetupOrUpdateBranchInput
+): Promise<string> {
+  const supabase = createClient();
+  const cleanCode = input.code?.trim().toUpperCase() || '';
+  const cleanName = input.name?.trim() || '';
+  const cleanAddress = input.address?.trim() || null;
+  const cleanPhone = input.phone?.trim() || null;
+  const cleanTarget = Math.max(0, Number(input.monthlyTarget ?? 0));
+
+  const { data, error } = await supabase.rpc('setup_or_update_branch', {
+    p_actor_id: input.actorId,
+    p_branch_id: input.branchId ?? null,
+    p_code: cleanCode,
+    p_name: cleanName,
+    p_address: cleanAddress,
+    p_phone: cleanPhone,
+    p_monthly_target: cleanTarget,
+  });
+
+  if (!error && data) {
+    return String(data);
+  }
+
+  // Fallback nếu SQL chưa chạy bản cập nhật mới nhất (PGRST202)
+  if (error && (error.code === 'PGRST202' || error.message?.includes('setup_or_update_branch'))) {
+    let resolvedBranchId = input.branchId || '';
+
+    if (resolvedBranchId && cleanCode && cleanName) {
+      const { error: updErr } = await supabase
+        .from('branches')
+        .update({
+          code: cleanCode,
+          name: cleanName,
+          address: cleanAddress,
+          phone: cleanPhone,
+          monthly_target: cleanTarget,
+        })
+        .eq('id', resolvedBranchId);
+      throwIfError(updErr, 'Không thể cập nhật thông tin chi nhánh');
+    } else if (!resolvedBranchId) {
+      if (!cleanCode || !cleanName) {
+        throw new Error('Vui lòng nhập đầy đủ Mã chi nhánh và Tên chi nhánh.');
+      }
+      const { data: upserted, error: upsertErr } = await supabase
+        .from('branches')
+        .upsert(
+          {
+            code: cleanCode,
+            name: cleanName,
+            address: cleanAddress,
+            phone: cleanPhone,
+            monthly_target: cleanTarget,
+          },
+          { onConflict: 'code' }
+        )
+        .select('id')
+        .single();
+      throwIfError(upsertErr, 'Không thể tạo chi nhánh mới');
+      if (!upserted?.id) {
+        throw new Error('Không nhận được mã chi nhánh mới sau khi tạo.');
+      }
+      resolvedBranchId = String(upserted.id);
+    }
+
+    const { error: profErr } = await supabase
+      .from('user_profiles')
+      .update({ branch_id: resolvedBranchId })
+      .eq('id', input.actorId);
+    throwIfError(profErr, 'Không thể gắn chi nhánh vào hồ sơ của bạn');
+    return resolvedBranchId;
+  }
+
+  throwIfError(error, 'Không thể lưu thông tin chi nhánh');
+  throw new Error('Không nhận được mã chi nhánh sau khi lưu.');
+}
